@@ -26,6 +26,15 @@
  *    beats are diverted into staging; no directory/way write; denied/corrupt => BUS_ERROR + errAddr.
  *  - WB / DEALLOC spill: internal PutFullData through SinkA = the ordinary coherent Put flow (probe
  *    L1 copies to N, merge, dirty; allocate on miss). AccessAck.denied => BUS_ERROR.
+ *  - CacheFlex (TASK-8) owner-scoped PRESERVE (ISA_ABI §2 "Spill layout & scope", L2-001 v1.6.0 §5.4
+ *    step 4): DEALLOC spills only x==1 slots of wayMask whose owner == req.owner; every other x==1 slot
+ *    of wayMask (other owners' on PRESERVE, all of them on DISCARD) is WIPED by a zero-fill through the
+ *    SPM data port, never written to the backing; x==0 slots are untouched; then x := 0 for every slot
+ *    of the returned ways (step 5).
+ *  - CacheFlex (TASK-8) DL_CHK (spill target validity pre-check): the same set sweep, read-only (no
+ *    slot-table write, no data/directory access, no quiesce); one response per live owned slot of
+ *    wayMask (live = 1, off = (rank(way, wayMap) * sets + set) * 64), then a terminator (live = 0,
+ *    last = 1). The core checks backing + off for every beat before it sends the real DEALLOC.
  */
 
 package sifive.blocks.inclusivecache
@@ -144,7 +153,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val respErrAddr = Reg(UInt(cf.paddrBits.W))
   val respData = Reg(Bool())                 // resp carries the slot data (LD)
   val dlActive = RegInit(false.B)
-  val dlRow = Reg(Vec(nWays, new CFSlotEntry(cf.ownerBits)))
+  val dlCand = Reg(UInt(nWays.W))            // CacheFlex (TASK-8): ways of curSet still to spill / wipe / report
+  val dlSpill = Reg(UInt(nWays.W))           // CacheFlex (TASK-8): ... of which spilled (own live, PRESERVE)
   val dlErr = Reg(Bool())
   val beatCnt = RegInit(0.U(8.W))
   val errSeen = Reg(Bool())
@@ -152,6 +162,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val flushTag = Reg(UInt(params.tagBits.W))
   val prepCount = RegInit(false.B)
   val putAcked = RegInit(false.B)
+  val respLive = RegInit(false.B)            // CacheFlex (TASK-8): DL_CHK beat carries an offset
+  val respOff = Reg(UInt(log2Ceil(nWays * nSets * slotBytes).W))
 
   def max1(x: Int) = if (x < 1) 1 else x
 
@@ -181,7 +193,9 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   io.spm.resp.bits.data := Mux(respData, buf.asUInt, 0.U)
   io.spm.resp.bits.untagged := respUntagged
   io.spm.resp.bits.errAddr := respErrAddr
-  io.spm.resp.bits.last := r.last
+  io.spm.resp.bits.last := Mux(r.kind === SpmKind.DL_CHK, !respLive, r.last)
+  io.spm.resp.bits.live := respLive
+  io.spm.resp.bits.off := respOff
   io.spm.convClean := convCleanP
   io.spm.convDirty := convDirtyP
   convCleanP := false.B
@@ -226,6 +240,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val isTAG  = r.kind === SpmKind.TAG
   val isCHK  = r.kind === SpmKind.CHK
   val isDL   = r.kind === SpmKind.DEALLOC
+  val isDLC  = r.kind === SpmKind.DL_CHK
 
   val (paTag, paSet, paOff) = params.parseAddress(r.pa)
   val lgBytes = OHToUInt(r.bytes(log2Ceil(slotBytes), 0))  // bytes is a power of two (asserted)
@@ -237,7 +252,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val putShift = Mux(isDL, 0.U, r.subOff)
   val putData  = buf.asUInt >> (putShift << 3)
   val dlRank   = PopCount(r.wayMap & ((1.U << curWay) - 1.U)(nWays-1, 0))
-  val dlAddr   = r.pa + (((dlRank << params.setBits) | curSet) << params.offsetBits)
+  val dlOff    = ((dlRank << params.setBits) | curSet) << params.offsetBits   // logical SPM offset
+  val dlAddr   = r.pa + dlOff
   val putAddr  = Mux(isDL, dlAddr, r.pa)(cf.paddrBits-1, 0)
   val putBytes = Mux(isDL, slotBytes.U, r.bytes)
   val putLg    = Mux(isDL, log2Ceil(slotBytes).U, lgBytes)
@@ -288,6 +304,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
         respUntagged := false.B
         respErrAddr := 0.U
         respStatus := SpmStatus.OK
+        respLive := false.B
         curSet := q.set
         curWay := q.way
         qSetR := q.set
@@ -310,6 +327,10 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
           dlActive := true.B
           dlErr := false.B
           holdA := true.B
+          curSet := 0.U
+          state := sDlRd
+        } .elsewhen (q.kind === SpmKind.DL_CHK) {
+          // CacheFlex (TASK-8): read-only sweep of the slot table (no quiesce, no victim exclusion)
           curSet := 0.U
           state := sDlRd
         } .elsewhen (q.kind === SpmKind.LD || q.kind === SpmKind.ST || q.kind === SpmKind.CP_COMMIT ||
@@ -556,24 +577,45 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
       }
     }
 
-    // ---- DEALLOC: sweep every set; spill live slots of wayMask if preserve; clear x
+    // ---- DEALLOC: sweep every set; spill live slots of wayMask owned by req.owner if preserve; clear x
+    // ---- DL_CHK (CacheFlex TASK-8): same sweep, report the offset of each live owned slot, no write
     is (sDlRd) {
       tblRen := true.B
       tblRaddr := curSet
       state := sDlRow
     }
     is (sDlRow) {
-      dlRow := tblRow
-      curWay := 0.U
-      state := sDlWay
+      // CacheFlex (TASK-8): DL_CHK candidates = live slots of wayMask owned by req.owner; DEALLOC
+      // candidates = every live slot of wayMask: spilled if owned by req.owner and PRESERVE, else wiped by
+      // zero-fill (L2-001 v1.6.0 §5.4 step 4). Only candidate ways are visited (priority-encoded), so a set
+      // without candidates costs 3 cycles: the DL_CHK + DEALLOC sweeps of one spm_deallocate must stay
+      // well inside BOOM's 2^14-cycle no-commit hang detector.
+      val live = VecInit((0 until nWays).map { w => r.wayMask(w) && tblRow(w).x }).asUInt
+      val own  = VecInit((0 until nWays).map { w => tblRow(w).owner === r.owner }).asUInt
+      val cm   = Mux(isDLC, live & own, live)
+      dlCand  := cm
+      dlSpill := Mux(r.preserve && !isDLC, live & own, 0.U)
+      step := 0.U
+      curWay := PriorityEncoder(cm)
+      state := Mux(cm === 0.U, sDlWr, sDlWay)
     }
     is (sDlWay) {
-      val cand = r.wayMask(curWay) && dlRow(curWay).x && r.preserve
-      when (cand && step === 0.U) {
+      // entered only with curWay a candidate (dlCand(curWay))
+      when (step === 0.U && isDLC) {
+        step := 1.U
+        respLive := true.B
+        respOff := dlOff
+        respStatus := SpmStatus.OK
+        state := sResp            // continues at sDlWay (step 1 -> next way) after the beat is taken
+      } .elsewhen (step === 0.U && dlSpill(curWay)) {
         // read the live slot, then spill it with a coherent PutFullData
         step := 1.U
         gotoRead(sDlWay)
-      } .elsewhen (cand && step === 1.U) {
+      } .elsewhen (step === 0.U) {
+        // CacheFlex (TASK-8): wipe (other owner's live slot, or any live slot on DISCARD): zero-fill
+        step := 2.U
+        gotoWrite(sDlWay, zero = true)
+      } .elsewhen (step === 1.U && !isDLC) {
         step := 2.U
         beatCnt := 0.U
         putAcked := false.B
@@ -581,18 +623,22 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
         state := sASend
       } .otherwise {
         step := 0.U
-        when (curWay === (nWays-1).U) { state := sDlWr } .otherwise { curWay := curWay + 1.U }
+        val rest = dlCand & ~UIntToOH(curWay, nWays)
+        dlCand := rest
+        curWay := PriorityEncoder(rest)
+        when (rest === 0.U) { state := sDlWr }
       }
     }
     is (sDlWr) {
-      tblWen := true.B
+      tblWen := !isDLC
       tblWaddr := curSet
       tblWmask := r.wayMask
       tblWdata.foreach { e => e.x := false.B; e.owner := 0.U }
       when (curSet === (nSets-1).U) {
         dlActive := false.B
         respErrAddr := r.pa
-        respond(Mux(dlErr, SpmStatus.BUS_ERROR, SpmStatus.OK))
+        respLive := false.B    // DL_CHK terminator (live = 0, last = 1)
+        respond(Mux(dlErr && !isDLC, SpmStatus.BUS_ERROR, SpmStatus.OK))
       } .otherwise {
         curSet := curSet + 1.U
         state := sDlRd
@@ -601,8 +647,13 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
 
     is (sResp) {
       when (io.spm.resp.fire) {
-        holdA := false.B
-        state := sIdle
+        when (isDLC && respLive) {
+          respLive := false.B
+          state := sDlWay       // CacheFlex (TASK-8): DL_CHK offset beat taken, continue the sweep
+        } .otherwise {
+          holdA := false.B
+          state := sIdle
+        }
       }
     }
   }

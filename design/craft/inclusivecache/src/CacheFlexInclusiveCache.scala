@@ -200,6 +200,8 @@ class CFInclusiveCache(
       val respErr    = RegInit(0.U(cf.paddrBits.W))
       val respData   = RegInit(VecInit(Seq.fill(cf.slotBytes / 8)(0.U(64.W))))
       val respCount  = RegInit(0.U(32.W))
+      val respLive   = RegInit(false.B)                       // CacheFlex (TASK-8): DL_CHK beat
+      val respOff    = RegInit(0.U(spm.resp.bits.off.getWidth.W))
       val cntClean   = RegInit(0.U(32.W))
       val cntDirty   = RegInit(0.U(32.W))
 
@@ -237,6 +239,8 @@ class CFInclusiveCache(
         respErr    := spm.resp.bits.errAddr
         respData   := spm.resp.bits.data.asTypeOf(respData)
         respCount  := respCount + 1.U
+        respLive   := spm.resp.bits.live
+        respOff    := spm.resp.bits.off
       }
       spm.wayMap := Mux(injEn, injWayMap, core.wayMap)
       core.convClean := spm.convClean
@@ -250,9 +254,9 @@ class CFInclusiveCache(
       }), RegFieldDesc("cf_inj_fire", "CacheFlex TEST-ONLY: write = issue the staged SpmReq"))
       val status = RegField.r(64, Cat(respValid, injPending), RegFieldDesc("cf_inj_status", "bit0 req pending, bit1 resp valid"))
       val resp = RegField(64,
-        RegReadFn(Cat(respCount(15, 0), 0.U(4.W), respKind, 0.U(4.W), respLast, respUntag, respStatus)),
+        RegReadFn(Cat(respCount(15, 0), 0.U(4.W), respKind, 0.U(3.W), respLive, respLast, respUntag, respStatus)),
         RegWriteFn((ivalid, data) => { when (ivalid) { respValid := false.B }; true.B }),
-        RegFieldDesc("cf_inj_resp", "status[1:0] untagged[2] last[3] kind[11:8] count[31:16]; write = pop"))
+        RegFieldDesc("cf_inj_resp", "status[1:0] untagged[2] last[3] live[4] kind[11:8] count[31:16]; write = pop"))
 
       Seq(
         0x800 -> Seq(RegField(1, injEn, RegFieldDesc("cf_inj_en", "CacheFlex TEST-ONLY injector select"))),
@@ -272,6 +276,7 @@ class CFInclusiveCache(
         0x8c8 -> Seq(status),
         0x8d0 -> Seq(resp),
         0x8d8 -> Seq(RegField.r(cf.paddrBits, respErr)),
+        0x8e0 -> Seq(RegField.r(respOff.getWidth, respOff)),   // CacheFlex (TASK-8): DL_CHK offset
         0x940 -> Seq(RegField(32, cntClean)),
         0x948 -> Seq(RegField(32, cntDirty))) ++
       injData.zipWithIndex.map { case (d, i) => (0x880 + 8*i) -> Seq(RegField(64, d)) } ++
