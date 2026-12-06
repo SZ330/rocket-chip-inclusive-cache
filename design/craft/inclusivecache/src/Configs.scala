@@ -56,7 +56,7 @@ class WithInclusiveCache(
       memCycles = outerLatencyCycles,
       writeBytes = site(XLen)/8,
       portFactor = subBankingFactor)
-  case BankedL2Key => up(BankedL2Key, site).copy(coherenceManager = { context =>
+  case BankedL2Key => up(BankedL2Key, site).copy(coherenceManager = { context => if (context.p(freechips.rocketchip.cacheflex.CacheFlexKey).isDefined) CacheFlexL2.coherenceManager(context) else { // CacheFlex (TASK-8)
     implicit val p = context.p
     val sbus = context.tlBusWrapperLocationMap(SBUS)
     val cbus = context.tlBusWrapperLocationMap.lift(CBUS).getOrElse(sbus)
@@ -129,6 +129,6 @@ class WithInclusiveCache(
     }
 
     ElaborationArtefacts.add("l2.json", l2.module.json)
-    (filter.node, lastLevelNode, None)
+    (filter.node, lastLevelNode, None) }
   })
 })
