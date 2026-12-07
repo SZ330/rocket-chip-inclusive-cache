@@ -35,6 +35,9 @@
  *    slot-table write, no data/directory access, no quiesce); one response per live owned slot of
  *    wayMask (live = 1, off = (rank(way, wayMap) * sets + set) * 64), then a terminator (live = 0,
  *    last = 1). The core checks backing + off for every beat before it sends the real DEALLOC.
+ *  - CacheFlex (TASK-22) progress: both sweeps pulse SpmL2Port.progress once per completed set (sDlWr).
+ *    A fully used 7-way PRESERVE deallocate runs ~10^5 cycles; the core counts each pulse as forward
+ *    progress for its sim-only no-commit watchdog (SpmCoreHookup), so only a stalled sweep trips it.
  */
 
 package sifive.blocks.inclusivecache
@@ -55,6 +58,17 @@ class CFFlushReq(params: InclusiveCacheParameters) extends InclusiveCacheBundle(
 {
   val tag = UInt(params.tagBits.W)
   val set = UInt(params.setBits.W)
+}
+
+// CacheFlex (TASK-22): one performed PREPARE (first-touch conversion), for the sim-only conversion monitor
+class CFPrepEvt(params: InclusiveCacheParameters, cf: CacheFlexParams) extends InclusiveCacheBundle(params)
+{
+  val set     = UInt(params.setBits.W)
+  val way     = UInt(params.wayBits.W)
+  val owner   = UInt(cf.ownerBits.W)
+  val kind    = UInt(SpmKind.width.W)   // sideband op that triggered the PREPARE
+  val flushed = Bool()                  // the way held a valid line that was flushed
+  val dirty   = Bool()                  // the engine's classification (= the convDirty pulse)
 }
 
 class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSource: Int, cfOuterSource: Int) extends Module
@@ -99,6 +113,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
     // SourceD run-ahead hazard check
     val haz      = Valid(new SourceDHazard(params))
     val hazSafe  = Input(Bool())
+    // CacheFlex (TASK-22): sim-only conversion monitor tap (same cycle as the convClean/convDirty pulse)
+    val prepEvt  = Valid(new CFPrepEvt(params, cf))
   })
 
   // ------------------------------------------------------------------ state
@@ -164,6 +180,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val putAcked = RegInit(false.B)
   val respLive = RegInit(false.B)            // CacheFlex (TASK-8): DL_CHK beat carries an offset
   val respOff = Reg(UInt(log2Ceil(nWays * nSets * slotBytes).W))
+  val prepFlushed = Reg(Bool())              // CacheFlex (TASK-22): PREPARE flushed a valid line (monitor only)
 
   def max1(x: Int) = if (x < 1) 1 else x
 
@@ -198,6 +215,17 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   io.spm.resp.bits.off := respOff
   io.spm.convClean := convCleanP
   io.spm.convDirty := convDirtyP
+  // CacheFlex (TASK-22): forward progress of a DEALLOC / DL_CHK sweep, one pulse per completed set. The
+  // core uses it only to hold off its sim-only no-commit watchdog while the spm_deallocate is pending; a
+  // stalled sweep (quiesce, Put ack, DL_CHK beat never taken) stops the pulses and the watchdog fires.
+  io.spm.progress := state === sDlWr
+  io.prepEvt.valid        := convCleanP || convDirtyP
+  io.prepEvt.bits.set     := curSet
+  io.prepEvt.bits.way     := curWay
+  io.prepEvt.bits.owner   := r.owner
+  io.prepEvt.bits.kind    := r.kind
+  io.prepEvt.bits.flushed := prepFlushed
+  io.prepEvt.bits.dirty   := convDirtyP
   convCleanP := false.B
   convDirtyP := false.B
 
@@ -404,6 +432,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
         } .otherwise {
           val e = ways(curWay)
           dirtySeen := false.B
+          prepFlushed := e.state =/= INVALID
           when (e.state =/= INVALID) {
             flushTag := e.tag
             state := sFlushReq

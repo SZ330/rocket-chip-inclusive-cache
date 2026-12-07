@@ -443,8 +443,88 @@ class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexParams) ext
 
   private def afmt(x: AddressSet) = s"""{"base":${x.base},"mask":${x.mask}}"""
   private def addresses = params.inner.manager.managers.flatMap(_.address).map(afmt _).mkString(",")
+  // ------------------------------------------------------------------------------------------
+  // CacheFlex (TASK-22) sim-only first-touch conversion monitor (cf.convTrace: test config only).
+  // Independent of the SPM conversion counters: the kind is taken from the outer C channel (a
+  // ReleaseData of exactly the flushed line between the engine's forced-line flush and the end of its
+  // PREPARE), not from the engine's relData snoop that drives convClean/convDirty. Both are printed.
+  // ------------------------------------------------------------------------------------------
+  if (cf.convTrace) {
+    val armed    = RegInit(false.B)
+    val obsDirty = RegInit(false.B)
+    val fTag     = Reg(UInt(params.tagBits.W))
+    val fSet     = Reg(UInt(params.setBits.W))
+    when (engine.io.x.fire) {
+      armed := true.B
+      obsDirty := false.B
+      fTag := engine.io.x.bits.tag
+      fSet := engine.io.x.bits.set
+    }
+    val relLine = io.out.c.fire && io.out.c.bits.opcode === TLMessages.ReleaseData &&
+                  io.out.c.bits.address === params.expandAddress(fTag, fSet, 0.U)
+    when (armed && relLine) { obsDirty := true.B }
+    val ev = engine.io.prepEvt
+    when (ev.valid) { armed := false.B; obsDirty := false.B }
+    val mon = Module(new CFConvMonitor(params.setBits, params.wayBits, cf.ownerBits, SpmKind.width))
+    mon.io.clock    := clock
+    mon.io.reset    := reset.asBool
+    mon.io.valid    := ev.valid
+    mon.io.obsDirty := armed && obsDirty && ev.bits.flushed
+    mon.io.engDirty := ev.bits.dirty
+    mon.io.flushed  := ev.bits.flushed
+    mon.io.set      := ev.bits.set
+    mon.io.way      := ev.bits.way
+    mon.io.owner    := ev.bits.owner
+    mon.io.op       := ev.bits.kind
+  }
+
   private def setBits = params.addressMapping.drop(params.offsetBits).take(params.setBits).mkString(",")
   private def tagBits = params.addressMapping.drop(params.offsetBits + params.setBits).take(params.tagBits).mkString(",")
   private def simple = s""""reset":"${reset.pathName}","tagBits":[${tagBits}],"setBits":[${setBits}],"blockBytes":${params.cache.blockBytes},"ways":${params.cache.ways}"""
   def json: String = s"""{"addresses":[${addresses}],${simple},"directory":${directory.json},"subbanks":${bankedStore.json}}"""
+}
+
+/** CacheFlex (TASK-22): sim-only conversion monitor. Everything is inside `ifndef SYNTHESIS; elaborated only
+  * with CacheFlexParams.convTrace (U50CacheFlexVLEN128DebugConfig). One stderr line per performed PREPARE:
+  *   CF_CONV cyc=<n> kind=<clean|dirty> eng=<clean|dirty> set=<s> way=<w> owner=<o> op=<k> flushed=<0|1> n_clean=<c> n_dirty=<d>
+  * cyc = L2 clock cycles since reset; kind = observed on the outer C channel; eng = engine classification
+  * (the convClean/convDirty pulse); n_clean / n_dirty = running totals of kind (this L2 bank). */
+class CFConvMonitor(setBits: Int, wayBits: Int, ownerBits: Int, kindBits: Int) extends BlackBox with HasBlackBoxInline
+{
+  val io = IO(new Bundle {
+    val clock    = Input(Clock())
+    val reset    = Input(Bool())
+    val valid    = Input(Bool())
+    val obsDirty = Input(Bool())
+    val engDirty = Input(Bool())
+    val flushed  = Input(Bool())
+    val set      = Input(UInt(setBits.W))
+    val way      = Input(UInt(wayBits.W))
+    val owner    = Input(UInt(ownerBits.W))
+    val op       = Input(UInt(kindBits.W))
+  })
+  setInline("CFConvMonitor.v",
+    s"""module CFConvMonitor(
+       |  input clock, input reset, input valid, input obsDirty, input engDirty, input flushed,
+       |  input [${setBits-1}:0] set, input [${wayBits-1}:0] way, input [${ownerBits-1}:0] owner, input [${kindBits-1}:0] op);
+       |`ifndef SYNTHESIS
+       |  reg [63:0] cyc;
+       |  reg [63:0] nClean;
+       |  reg [63:0] nDirty;
+       |  always @(posedge clock) begin
+       |    if (reset) begin
+       |      cyc <= 64'd0; nClean <= 64'd0; nDirty <= 64'd0;
+       |    end else begin
+       |      cyc <= cyc + 64'd1;
+       |      if (valid) begin
+       |        if (obsDirty) nDirty <= nDirty + 64'd1; else nClean <= nClean + 64'd1;
+       |        $$fwrite(32'h80000002, "CF_CONV cyc=%0d kind=%s eng=%s set=%0d way=%0d owner=%0d op=%0d flushed=%0d n_clean=%0d n_dirty=%0d\\n",
+       |          cyc, obsDirty ? "dirty" : "clean", engDirty ? "dirty" : "clean", set, way, owner, op, flushed,
+       |          obsDirty ? nClean : nClean + 64'd1, obsDirty ? nDirty + 64'd1 : nDirty);
+       |      end
+       |    end
+       |  end
+       |`endif
+       |endmodule
+       |""".stripMargin)
 }

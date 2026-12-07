@@ -245,6 +245,7 @@ class CFInclusiveCache(
       spm.wayMap := Mux(injEn, injWayMap, core.wayMap)
       core.convClean := spm.convClean
       core.convDirty := spm.convDirty
+      core.progress  := spm.progress
       when (spm.convClean) { cntClean := cntClean + 1.U }
       when (spm.convDirty) { cntDirty := cntDirty + 1.U }
 
