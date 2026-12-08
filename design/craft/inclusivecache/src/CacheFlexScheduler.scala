@@ -148,8 +148,15 @@ class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexHwParams) e
   sourceE.io.req.bits.viewAsSupertype(chiselTypeOf(schedule.e.bits)) := schedule.e.bits
   sourceX.io.req.bits.viewAsSupertype(chiselTypeOf(schedule.x.bits)) := schedule.x.bits
 
-  directory.io.write.valid := schedule.dir.valid
-  directory.io.write.bits.viewAsSupertype(chiselTypeOf(schedule.dir.bits)) := schedule.dir.bits
+  // CacheFlex: the CF engine's directory write (write-through dirty clear, its set quiesced) takes the
+  // write port only in cycles without an MSHR directory write. The port is a 1-entry queue whose ready
+  // does not depend on valid, so an engine write simply blocks MSHR dir writes for the next cycle via
+  // directory.io.write.ready (already part of mshr_request); no combinational path to the engine.
+  directory.io.write.valid := schedule.dir.valid || engine.io.dirWrite.valid
+  directory.io.write.bits.viewAsSupertype(chiselTypeOf(schedule.dir.bits)) :=
+    Mux(schedule.dir.valid, schedule.dir.bits, engine.io.dirWrite.bits)
+  engine.io.dirWrite.ready := directory.io.write.ready && !schedule.dir.valid
+  assert (!(schedule.dir.valid && !directory.io.write.ready), "CacheFlex: MSHR directory write without a free write port")
 
   // Forward meta-data changes from nested transaction completion
   val select_c  = mshr_selectOH(params.mshrs-1)
@@ -405,11 +412,12 @@ class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexHwParams) e
   engine.io.d.bits  := sourceD.io.d.bits
   sourceD.io.d.ready := Mux(dCF, engine.io.d.ready, io.in.d.ready)
 
-  // Outer A: SourceA (Acquire) and the CF non-allocating Get; a started request is never retracted
+  // Outer A: SourceA (Acquire) and the CF non-allocating Get / write-through PutFullData. A started CF
+  // message is never retracted nor interleaved: the lock holds until its LAST beat has fired.
   val oaLockCF = RegInit(false.B)
   val oaSelCF = oaLockCF || (engine.io.oa.valid && !sourceA.io.a.valid)
-  when (oaSelCF && io.out.a.valid && !io.out.a.ready) { oaLockCF := true.B }
-  when (io.out.a.fire) { oaLockCF := false.B }
+  val oaLast = params.outer.last(io.out.a)
+  when (oaSelCF && io.out.a.valid) { oaLockCF := !(io.out.a.fire && oaLast) }
   io.out.a.valid := Mux(oaSelCF, engine.io.oa.valid, sourceA.io.a.valid)
   io.out.a.bits  := Mux(oaSelCF, engine.io.oa.bits,  sourceA.io.a.bits)
   sourceA.io.a.ready := !oaSelCF && io.out.a.ready

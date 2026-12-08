@@ -39,8 +39,15 @@
  *    through SinkA = the ordinary Get-hit MSHR flow (probe L1 to B if TRUNK); the AccessAckData beats
  *    are diverted into the staging buffer. Miss: outer Get (source `cfOuterSource`) whose AccessAckData
  *    beats are diverted into staging; no directory/way write; denied/corrupt => BUS_ERROR + errAddr.
- *  - WB / DEALLOC spill: internal PutFullData through SinkA = the ordinary coherent Put flow (probe
- *    L1 copies to N, merge, dirty; allocate on miss). AccessAck.denied => BUS_ERROR.
+ *  - WB / DEALLOC spill = WRITE-THROUGH of one full 64 B line L (ISA_ABI §4.1, manager note SPE-5), the
+ *    `wt` sub-sequence: quiesce set(L) (A held, no MSHR on the set), raw directory lookup of L.
+ *    Hit: internal PutFullData through SinkA = the ordinary Put-hit MSHR flow (probe every L1 copy toN,
+ *    write the 64 B in place; never allocates: it is a hit), re-quiesce until that MSHR has retired, raw
+ *    re-read of the entry and an engine directory write of the same entry with dirty := 0 (state / tag
+ *    as the Put left them: clients cleared by the toN probe, TRUNK -> TIP). Miss: no directory / way
+ *    write at all. Both: outer PutFullData of the 64 B (source cfOuterSource, outer D AccessAck diverted
+ *    to the engine). The op responds / the spill pulses only after that AccessAck (memory updated);
+ *    denied / corrupt on either Put => BUS_ERROR (WB) / dlErr (DEALLOC).
  *  - DEALLOC sweep (MICROARCH §2.5): every set, every way of wayMask: an X slot owned by req.owner is
  *    spilled on PRESERVE to pa + logical_off (logical_off = rank(way, pre-dealloc wayMap) * 64 KiB +
  *    set * 64, ascending way order), pulsing SpmL2Port.spill once per spilled slot; every other X slot
@@ -127,6 +134,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
     // directory raw read
     val dirRead   = Decoupled(UInt(params.setBits.W))
     val dirResult = Flipped(Valid(Vec(nWays, new DirectoryEntry(params))))
+    // directory write (write-through: clear dirty of the in-place updated line; set quiesced)
+    val dirWrite  = Decoupled(new DirectoryWrite(params))
     // data store SPM port
     val bs       = Decoupled(new CFSpmStoreReq(params))
     val bsRData  = Input(Vec(g.numBanks, UInt(g.codeBits.W)))
@@ -163,6 +172,13 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   val sDlRow = 22.U(5.W)
   val sDlWay = 23.U(5.W)
   val sDlWr = 24.U(5.W)
+  // write-through sub-sequence (WB / DEALLOC spill), entered via gotoWT
+  val sWtRe = 25.U(5.W)      // after the in-place Put: re-quiesce (its MSHR must have retired)
+  val sWtClr = 26.U(5.W)     // raw directory re-read of set(L)
+  val sWtClrW = 27.U(5.W)
+  val sWtDirW = 28.U(5.W)    // directory write: same entry, dirty := 0
+  val sOPSend = 29.U(5.W)    // outer PutFullData beats
+  val sOPWait = 30.U(5.W)    // outer AccessAck
   val state = RegInit(sWipe)  // (states are 5-bit constants above)
 
   val r = Reg(new SpmReq(cf))                // the op being processed
@@ -200,6 +216,11 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   val respLive = RegInit(false.B)            // CacheFlex (TASK-8): DL_CHK beat carries an offset
   val respOff = Reg(UInt(log2Ceil(nWays * nSets * slotBytes).W))
   val prepFlushed = Reg(Bool())              // CacheFlex (TASK-22): PREPARE flushed a valid line (monitor only)
+  val wt = RegInit(false.B)                  // write-through sub-sequence active (sDirRd/sDirWait mode)
+  val retW = Reg(UInt(5.W))                  // continuation of the write-through
+  val wtWay = Reg(UInt(params.wayBits.W))    // hit way of L
+  val wtEnt = Reg(new DirectoryEntry(params))
+  val opAcked = RegInit(false.B)             // outer Put AccessAck received
 
   def max1(x: Int) = if (x < 1) 1 else x
 
@@ -269,6 +290,10 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   io.x.bits.set := curSet
   io.dirRead.valid := false.B
   io.dirRead.bits := qSetR
+  io.dirWrite.valid := false.B
+  io.dirWrite.bits.set  := qSetR
+  io.dirWrite.bits.way  := wtWay
+  io.dirWrite.bits.data := wtEnt
   io.bs.valid := false.B
   io.bs.bits.write := false.B
   io.bs.bits.way := curWay
@@ -310,16 +335,16 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   val nInnerBeats = Mux(r.bytes <= innerBeat.U, 1.U, r.bytes >> log2Ceil(innerBeat))
   val nOuterBeats = Mux(r.bytes <= outerBeat.U, 1.U, r.bytes >> log2Ceil(outerBeat))
 
-  // WB / DEALLOC put source data: slot bytes starting at subOff (WB) or 0 (DEALLOC spill)
-  val putShift = Mux(isDL, 0.U, r.subOff)
-  val putData  = buf.asUInt >> (putShift << 3)
+  // WB / DEALLOC put: always one full, aligned 64 B line (bridge frozen at one slot, ISA_ABI §4.1)
+  val putData  = buf.asUInt
   val dlRank   = PopCount(r.wayMap & ((1.U << curWay) - 1.U)(nWays-1, 0))
   val dlOff    = ((dlRank << params.setBits) | curSet) << params.offsetBits   // logical SPM offset
   val dlAddr   = r.pa + dlOff
   val putAddr  = Mux(isDL, dlAddr, r.pa)(cf.paddrBits-1, 0)
-  val putBytes = Mux(isDL, slotBytes.U, r.bytes)
-  val putLg    = Mux(isDL, log2Ceil(slotBytes).U, lgBytes)
-  val putBeats = Mux(isDL, (slotBytes / innerBeat).U, nInnerBeats)
+  val putLg    = log2Ceil(slotBytes).U
+  val putBeats = (slotBytes / innerBeat).U
+  val (wtTag, wtSet, _) = params.parseAddress(putAddr)
+  val opBeats  = slotBytes / outerBeat
 
   // CP_COMMIT: staging (normalised to byte 0) placed at subOff, written where mask & span
   val spanMask = VecInit(Seq.tabulate(slotBytes) { b => b.U >= r.subOff && b.U < (r.subOff +& r.bytes) }).asUInt
@@ -329,6 +354,11 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   def gotoRead(next: UInt): Unit = { ret := next; hazNext := sRdIssue; rowCnt := 0.U; state := sHaz }
   def gotoWrite(next: UInt, zero: Boolean): Unit = { ret := next; hazNext := sWrIssue; rowCnt := 0.U; zeroing := zero.B; state := sHaz }
   def respond(status: UInt): Unit = { respStatus := status; state := sResp }
+  // write-through of buf to line putAddr, then continue at `next` (errSeen = denied/corrupt seen)
+  def gotoWT(next: UInt): Unit = {
+    retW := next; wt := true.B; errSeen := false.B
+    qSetR := wtSet; holdA := true.B; quiet := 0.U; ret := sDirRd; state := sQuiesce
+  }
   def tagWrite(): Unit = {
     tblWen := true.B
     tblWaddr := curSet
@@ -341,8 +371,15 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
   val putAckNow = io.d.valid && !isCPF && (state === sASend || state === sDWait)
   when (putAckNow) {
     putAcked := true.B
-    errSeen := io.d.bits.denied || io.d.bits.corrupt
+    errSeen := errSeen || io.d.bits.denied || io.d.bits.corrupt
     dlErr := dlErr || io.d.bits.denied || io.d.bits.corrupt
+  }
+  // the outer Put's AccessAck (may in principle precede its last beat)
+  val opAckNow = io.od.valid && (state === sOPSend || state === sOPWait)
+  when (opAckNow) {
+    opAcked := true.B
+    errSeen := errSeen || io.od.bits.denied || io.od.bits.corrupt
+    dlErr := dlErr || io.od.bits.denied || io.od.bits.corrupt
   }
 
   // ------------------------------------------------------------------ FSM
@@ -361,6 +398,9 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
       when (io.spm.req.fire) {
         val q = io.spm.req.bits
         r := q
+        wt := false.B
+        assert (!(q.kind === SpmKind.WB) || (q.bytes === slotBytes.U && q.subOff === 0.U && q.pa(log2Ceil(slotBytes)-1, 0) === 0.U),
+          "CacheFlex: WB must be one full, 64 B-aligned slot (ISA_ABI §4.1 bridge granularity)")
         step := 0.U
         respData := false.B
         respUntagged := false.B
@@ -448,7 +488,16 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
     is (sDirWait) {
       when (io.dirResult.valid) {
         val ways = io.dirResult.bits
-        when (isCPF) {
+        when (wt) {
+          // write-through lookup of L: hit => in-place Put (SinkA) + clean; miss => outer Put only
+          val hits = VecInit(ways.map(w => w.state =/= INVALID && w.tag === wtTag)).asUInt
+          assert (PopCount(hits) <= 1.U)
+          wtWay := OHToUInt(hits)
+          beatCnt := 0.U
+          putAcked := false.B
+          opAcked := false.B
+          when (hits.orR) { ret := sWtRe; state := sASend } .otherwise { state := sOPSend }
+        } .elsewhen (isCPF) {
           val hits = VecInit(ways.map(w => w.state =/= INVALID && w.tag === paTag)).asUInt
           assert (PopCount(hits) <= 1.U)
           cpHit := hits.orR
@@ -540,12 +589,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
             for (b <- 0 until slotBytes) { when (r.mask(b)) { buf(b) := r.data(8*b+7, 8*b) } }
           } .elsewhen (isCPC) {
             for (b <- 0 until slotBytes) { when (cpMask(b)) { buf(b) := stageShifted(8*b+7, 8*b) } }
-          } .otherwise { // WB: coherent write of `bytes` at pa
-            beatCnt := 0.U
-            errSeen := false.B
-            putAcked := false.B
-            ret := sAfter
-            state := sASend
+          } .otherwise { // WB: write-through of the 64 B slot to pa
+            gotoWT(sAfter)
           }
         }
         is (4.U) {
@@ -672,10 +717,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
         gotoWrite(sDlWay, zero = true)
       } .elsewhen (step === 1.U && !isDLC) {
         step := 2.U
-        beatCnt := 0.U
-        putAcked := false.B
-        ret := sDlWay
-        state := sASend
+        gotoWT(sDlWay)          // spill = write-through to backing + logical_off; step 2 after the outer ack
       } .otherwise {
         step := 0.U
         val rest = dlCand & ~UIntToOH(curWay, nWays)
@@ -700,6 +742,51 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
       }
     }
 
+    // ---- write-through: clear dirty of the in-place updated line, then the outer Put
+    is (sWtRe) {
+      quiet := 0.U
+      ret := sWtClr
+      state := sQuiesce
+    }
+    is (sWtClr) {
+      io.dirRead.valid := true.B
+      when (io.dirRead.fire) { state := sWtClrW }
+    }
+    is (sWtClrW) {
+      when (io.dirResult.valid) {
+        val e = io.dirResult.bits(wtWay)
+        assert (e.state =/= INVALID && e.tag === wtTag, "CacheFlex: write-through line left L2 during its in-place Put")
+        wtEnt := e
+        wtEnt.dirty := false.B
+        state := sWtDirW
+      }
+    }
+    is (sWtDirW) {
+      io.dirWrite.valid := true.B
+      when (io.dirWrite.fire) { beatCnt := 0.U; state := sOPSend }
+    }
+    is (sOPSend) {
+      io.oa.valid := true.B
+      io.oa.bits.opcode  := TLMessages.PutFullData
+      io.oa.bits.param   := 0.U
+      io.oa.bits.size    := putLg
+      io.oa.bits.source  := cfOuterSource.U
+      io.oa.bits.address := params.expandAddress(wtTag, wtSet, 0.U)
+      io.oa.bits.mask    := ~0.U(outerBeat.W)
+      io.oa.bits.data    := (putData >> (beatCnt << log2Ceil(8*outerBeat)))(8*outerBeat-1, 0)
+      io.oa.bits.corrupt := false.B
+      when (io.oa.fire) {
+        val last = beatCnt === (opBeats - 1).U
+        beatCnt := Mux(last, 0.U, beatCnt + 1.U)
+        when (last) {
+          when (opAcked || opAckNow) { wt := false.B; state := retW } .otherwise { state := sOPWait }
+        }
+      }
+    }
+    is (sOPWait) {
+      when (opAcked || opAckNow) { wt := false.B; state := retW }
+    }
+
     is (sResp) {
       when (io.spm.resp.fire) {
         when (isDLC && respLive) {
@@ -715,6 +802,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
 
   // Inner / outer D beats are only expected while waiting for them
   assert (!io.d.valid  || state === sDWait || (state === sASend && !isCPF), "CacheFlex: unexpected inner D beat for the CF client")
-  assert (!io.od.valid || state === sODWait, "CacheFlex: unexpected outer D beat for the CF Get")
+  assert (!io.od.valid || state === sODWait || state === sOPSend || state === sOPWait,
+    "CacheFlex: unexpected outer D beat for the CF Get / Put")
   assert (!io.xResp.valid || state === sFlushWait, "CacheFlex: unexpected X response")
 }
