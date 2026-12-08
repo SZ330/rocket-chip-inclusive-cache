@@ -19,7 +19,7 @@ import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
 import freechips.rocketchip.cacheflex._
 
-class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexParams) extends Module
+class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexHwParams) extends Module
 {
   // CacheFlex (TASK-8): sources of the CF engine's internal requests
   val cfInnerSource = params.inner.client.endSourceId          // outside every inner client's range
@@ -485,7 +485,7 @@ class CFBankScheduler(params: InclusiveCacheParameters, cf: CacheFlexParams) ext
 }
 
 /** CacheFlex (TASK-22): sim-only conversion monitor. Everything is inside `ifndef SYNTHESIS; elaborated only
-  * with CacheFlexParams.convTrace (U50CacheFlexVLEN128DebugConfig). One stderr line per performed PREPARE:
+  * with CacheFlexHwParams.convTrace (WithCacheFlexConvTrace; off in every named config). One stderr line per performed PREPARE:
   *   CF_CONV cyc=<n> kind=<clean|dirty> eng=<clean|dirty> set=<s> way=<w> owner=<o> op=<k> flushed=<0|1> n_clean=<c> n_dirty=<d>
   * cyc = L2 clock cycles since reset; kind = observed on the outer C channel; eng = engine classification
   * (the convClean/convDirty pulse); n_clean / n_dirty = running totals of kind (this L2 bank). */

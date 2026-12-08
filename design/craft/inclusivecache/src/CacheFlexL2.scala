@@ -1,6 +1,5 @@
 /*
- * CacheFlex (TASK-8, Phase 2 Stage A, L2-001 v1.5.0 L2-a / SB-3): coherence-manager instantiation of
- * the CacheFlex L2. Called from WithInclusiveCache (Configs.scala) iff the coherence-manager context's
+ * CacheFlex (MICROARCH_RTL_SPEC §2): coherence-manager instantiation of the CacheFlex L2. Called from WithInclusiveCache (Configs.scala) iff the coherence-manager context's
  * Parameters have CacheFlexKey set. Same wiring as the upstream closure (filter, buffers, cork,
  * physical filter, l2_ctrl), with CFInclusiveCache, plus registration of the SPM sideband sink in
  * context.anyLocationMap (CacheFlexSpmL2Location) for the post-HasTiles binding trait.
@@ -16,6 +15,7 @@ import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
 import freechips.rocketchip.cacheflex._
 import sifive.blocks.inclusivecache._
+import _root_.cacheflex.{CacheFlexParams => P}
 
 object CacheFlexL2
 {
@@ -37,6 +37,17 @@ object CacheFlexL2
       bufInnerExterior,
       bufOuterInterior,
       bufOuterExterior) = p(InclusiveCacheKey)
+
+    // CacheFlex: the L2 geometry is frozen by the registry (MICROARCH_RTL_SPEC §2, ISA_ABI_SPEC §4):
+    // exactly P.L2_WAYS ways x P.L2_SETS sets x P.L2_LINE_BYTES blocks (P.L2_SIZE_BYTES) in one bank.
+    require (ways == P.L2_WAYS, s"CacheFlex: L2 ways = $ways, registry requires ${P.L2_WAYS}")
+    require (sets == P.L2_SETS, s"CacheFlex: L2 sets = $sets, registry requires ${P.L2_SETS}")
+    require (sbus.blockBytes == P.L2_LINE_BYTES,
+      s"CacheFlex: L2 block = ${sbus.blockBytes} B, registry requires ${P.L2_LINE_BYTES} B")
+    require (ways * sets * sbus.blockBytes == P.L2_SIZE_BYTES && sets * sbus.blockBytes == P.L2_WAY_BYTES,
+      s"CacheFlex: L2 capacity ${ways * sets * sbus.blockBytes} B != registry ${P.L2_SIZE_BYTES} B")
+    require (cf.nWays == P.L2_WAYS && cf.nSets == P.L2_SETS && cf.slotBytes == P.L2_SLOT_BYTES,
+      s"CacheFlex: CacheFlexHwParams geometry ${cf.nWays}x${cf.nSets}x${cf.slotBytes} != registry")
 
     val l2 = LazyModule(new CFInclusiveCache(
       CacheParameters(

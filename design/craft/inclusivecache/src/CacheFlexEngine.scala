@@ -1,43 +1,59 @@
 /*
- * CacheFlex (TASK-8, Phase 2 Stage A): the L2-side SPM engine of the CacheFlex InclusiveCache
- * (L2-001 v1.5.0 L2-c, L2-d, L2-e, L2-f, L2-h, L2-j; protocol results/phase2/rtl_cf/SIDEBAND.md).
- * Elaborated ONLY when CacheFlexKey is set.
+ * CacheFlex: the L2-side SPM engine of the CacheFlex InclusiveCache (specs/MICROARCH_RTL_SPEC.md §2,
+ * specs/ISA_ABI_SPEC.md §2 / §4.1; sideband types in rocket-chip cacheflex/SpmPort.scala). Ported from
+ * the VLEN=128 Stage-A engine (TASK-8 / TASK-22 of the earlier project) and adapted to ISA_ABI v2.
+ * Elaborated ONLY when CacheFlexKey is set. Constants: cacheflex.CacheFlexParams (generated) only.
  *
- * Mechanism (one sideband op at a time, FIFO; Stage A issues one op at a time anyway):
- *  - Slot table (L2-c): SyncReadMem(nSets) x Vec(nWays){x, owner}, wiped to 0 after reset, written only
- *    by TAG (x=1, owner) and DEALLOC (x=0). The directory entry of a live slot is INVALID.
+ * Mechanism (one sideband request beat at a time, FIFO; exactly one response per request beat, in order,
+ * resp.last = req.last; DL_CHK is the only kind with a response stream):
+ *  - Per-line metadata (MICROARCH §2.1): the slot table `tbl` below is the L2 directory-entry extension
+ *    {is_spm (= x), owner_id}; see the comment at its declaration.
+ *  - Multi-slot ops (ISA_ABI §2, VLEN = 1024): the core sends ONE spm_ld / spm_st (LD, ST, TAG) as two
+ *    request beats (same way, set and set + 1, last = 0 then 1, data / mask per 64 B slot). Every beat
+ *    is a complete, independent slot op: its own slot-table lookup, its own first-touch conversion
+ *    (PREPARE) iff that slot is not yet X, its own response. VLEN = 256 (subOff in {0, 32}, 32 B) and
+ *    VLEN = 512 (64 B) are one beat; LD returns and ST / CP_COMMIT take slot-aligned data / byte masks,
+ *    and a PREPARE always converts / zero-fills the whole 64 B slot.
+ *  - No owner fault (ISA_ABI v2): an access to an X slot owned by another owner simply proceeds and never
+ *    re-stamps owner_id; only a non-X slot is stamped (with req.owner) when it converts.
+ *  - Conversion counted once per slot: a PREPARE runs iff the slot is not X, and every op that PREPAREs
+ *    (LD with tag = 1, ST, CP_COMMIT, WB, TAG) also sets x = 1 within the same op, so convClean /
+ *    convDirty pulse exactly once per non-X -> X transition. LD with tag = 0 of a non-X slot has no side
+ *    effect at all (returns zeros, untagged = 1); a following TAG converts and stamps it.
  *  - Set quiesce (per-set serialization): before touching the directory or data of set S the engine
  *    takes the inner-A channel (external A traffic is held off at a message boundary), keeps the
  *    control (X) channel, and waits until no MSHR owns S and no request for S was accepted for two
  *    cycles. From then on only the engine creates A/X work for S; inner Releases (channel C) may still
  *    arrive and are handled by the ordinary scheduler (they never change a line's tag/validity).
- *  - PREPARE (L2-e): raw directory read of set S, entry `way`; if valid, an ordinary control FLUSH of
- *    exactly that line (tag, set) through the scheduler/MSHR flush flow (probe L1 to N if clients,
- *    Release[Data] to the outer level if dirty, directory := INVALID); then zero-fill of the slot
- *    through the SPM data port. convDirty iff the flush scheduled a ReleaseData for S, else convClean.
- *  - TAG: slot-table write x=1/owner (asserts it never re-tags another owner's live slot).
+ *  - PREPARE (lazy first-touch conversion, MICROARCH §2.3): raw directory read of set S, entry `way`; if
+ *    valid, an ordinary control FLUSH of exactly that line (tag, set) through the scheduler/MSHR flush
+ *    flow (probe the L1 copy to N, Release[Data] to the outer level if dirty, directory := INVALID);
+ *    then zero-fill of the slot through the SPM data port. convDirty iff the flush scheduled a
+ *    ReleaseData for S, i.e. the line was dirty in L2 OR the L1 probe returned dirty data (ProbeAckData
+ *    marks the L2 line dirty before its release); else convClean (incl. an absent / invalid line).
  *  - Data: dedicated SPM port in CFBankedStore (lowest priority + age promotion), guarded by the
  *    SourceD run-ahead hazard check (the evict_req/evict_safe comparator, borrowed for one cycle).
  *    Sub-8B byte enables are RMW of the whole slot here (R1).
- *  - CP_FETCH (L2-f): raw directory lookup of set(pa) under quiesce. Hit: internal non-caching Get
- *    (source `cfInnerSource`, outside every client's range => clientBit 0) through SinkA = the
- *    ordinary Get-hit MSHR flow (probe L1 to B if TRUNK, directory writeback); the AccessAckData beats
+ *  - CP_FETCH (non-allocating spm_cp source read): raw directory lookup of set(pa) under quiesce. Hit:
+ *    internal non-caching Get (source `cfInnerSource`, outside every client's range => clientBit 0)
+ *    through SinkA = the ordinary Get-hit MSHR flow (probe L1 to B if TRUNK); the AccessAckData beats
  *    are diverted into the staging buffer. Miss: outer Get (source `cfOuterSource`) whose AccessAckData
  *    beats are diverted into staging; no directory/way write; denied/corrupt => BUS_ERROR + errAddr.
  *  - WB / DEALLOC spill: internal PutFullData through SinkA = the ordinary coherent Put flow (probe
  *    L1 copies to N, merge, dirty; allocate on miss). AccessAck.denied => BUS_ERROR.
- *  - CacheFlex (TASK-8) owner-scoped PRESERVE (ISA_ABI §2 "Spill layout & scope", L2-001 v1.6.0 §5.4
- *    step 4): DEALLOC spills only x==1 slots of wayMask whose owner == req.owner; every other x==1 slot
- *    of wayMask (other owners' on PRESERVE, all of them on DISCARD) is WIPED by a zero-fill through the
- *    SPM data port, never written to the backing; x==0 slots are untouched; then x := 0 for every slot
- *    of the returned ways (step 5).
- *  - CacheFlex (TASK-8) DL_CHK (spill target validity pre-check): the same set sweep, read-only (no
- *    slot-table write, no data/directory access, no quiesce); one response per live owned slot of
- *    wayMask (live = 1, off = (rank(way, wayMap) * sets + set) * 64), then a terminator (live = 0,
- *    last = 1). The core checks backing + off for every beat before it sends the real DEALLOC.
- *  - CacheFlex (TASK-22) progress: both sweeps pulse SpmL2Port.progress once per completed set (sDlWr).
- *    A fully used 7-way PRESERVE deallocate runs ~10^5 cycles; the core counts each pulse as forward
- *    progress for its sim-only no-commit watchdog (SpmCoreHookup), so only a stalled sweep trips it.
+ *  - DEALLOC sweep (MICROARCH §2.5): every set, every way of wayMask: an X slot owned by req.owner is
+ *    spilled on PRESERVE to pa + logical_off (logical_off = rank(way, pre-dealloc wayMap) * 64 KiB +
+ *    set * 64, ascending way order), pulsing SpmL2Port.spill once per spilled slot; every other X slot
+ *    (other owners' on PRESERVE, all of them on DISCARD) is WIPED by a zero-fill through the SPM data
+ *    port, never written to the backing; non-X slots are untouched (their directory entries and data are
+ *    never accessed); then x := 0 for every slot of the returned ways (valid / dirty of a live slot are
+ *    already clear: its directory entry is INVALID). Returned ways stay victim-masked until the sweep ends.
+ *  - DL_CHK (spill target validity pre-check): the same set sweep, read-only (no slot-table write, no
+ *    data/directory access, no quiesce); one response per live owned slot of wayMask (live = 1,
+ *    off = logical_off), then a terminator (live = 0, last = 1).
+ *  - progress (TASK-22, BOOM no-commit watchdog): both sweeps pulse SpmL2Port.progress once per completed
+ *    set (sDlWr) AND once per completed slot (spill acked / wipe written / DL_CHK beat taken), so the gap
+ *    between pulses is bounded by ONE spill (one coherent PutFullData), not by a whole set of spills.
  */
 
 package sifive.blocks.inclusivecache
@@ -46,6 +62,7 @@ import chisel3._
 import chisel3.util._
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.cacheflex._
+import _root_.cacheflex.{CacheFlexParams => P}
 import MetaData._
 
 class CFSlotEntry(ownerBits: Int) extends Bundle
@@ -61,7 +78,7 @@ class CFFlushReq(params: InclusiveCacheParameters) extends InclusiveCacheBundle(
 }
 
 // CacheFlex (TASK-22): one performed PREPARE (first-touch conversion), for the sim-only conversion monitor
-class CFPrepEvt(params: InclusiveCacheParameters, cf: CacheFlexParams) extends InclusiveCacheBundle(params)
+class CFPrepEvt(params: InclusiveCacheParameters, cf: CacheFlexHwParams) extends InclusiveCacheBundle(params)
 {
   val set     = UInt(params.setBits.W)
   val way     = UInt(params.wayBits.W)
@@ -71,7 +88,7 @@ class CFPrepEvt(params: InclusiveCacheParameters, cf: CacheFlexParams) extends I
   val dirty   = Bool()                  // the engine's classification (= the convDirty pulse)
 }
 
-class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSource: Int, cfOuterSource: Int) extends Module
+class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerSource: Int, cfOuterSource: Int) extends Module
 {
   val g = CFStoreGeometry(params)
   val nWays     = params.cache.ways
@@ -80,7 +97,10 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val innerBeat = params.inner.manager.beatBytes
   val outerBeat = params.outer.manager.beatBytes
   require (cf.nWays == nWays && cf.nSets == nSets && cf.slotBytes == slotBytes,
-    s"CacheFlex: CacheFlexParams geometry (${cf.nWays}x${cf.nSets}x${cf.slotBytes}) != L2 (${nWays}x${nSets}x${slotBytes})")
+    s"CacheFlex: CacheFlexHwParams geometry (${cf.nWays}x${cf.nSets}x${cf.slotBytes}) != L2 (${nWays}x${nSets}x${slotBytes})")
+  require (nWays == P.L2_WAYS && nSets == P.L2_SETS && slotBytes == P.L2_LINE_BYTES && P.L2_SLOT_BYTES == P.L2_LINE_BYTES &&
+           nSets * slotBytes == P.L2_WAY_BYTES,
+    s"CacheFlex: L2 bank geometry ${nWays}x${nSets}x${slotBytes} B != registry ${P.L2_WAYS}x${P.L2_SETS}x${P.L2_LINE_BYTES} B")
   require (cfInnerSource < (1 << params.inner.bundle.sourceBits))
   require (cfOuterSource < (1 << params.outer.bundle.sourceBits))
   require (cf.paddrBits <= params.inner.bundle.addressBits)
@@ -163,7 +183,6 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val dirtySeen = Reg(Bool())
   val convCleanP = RegInit(false.B)
   val convDirtyP = RegInit(false.B)
-  val chkFault = RegInit(false.B)
   val respStatus = Reg(UInt(SpmStatus.width.W))
   val respUntagged = Reg(Bool())
   val respErrAddr = Reg(UInt(cf.paddrBits.W))
@@ -188,7 +207,17 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val stage = Reg(Vec(slotBytes, UInt(8.W)))
   val stageValid = RegInit(false.B)
 
-  // ------------------------------------------------------------------ slot table (L2-c)
+  // ------------------------------------------------------------------ slot table = L2 directory-entry extension
+  // MICROARCH_RTL_SPEC §2.1 "per-line metadata extension": is_spm (CFSlotEntry.x) and owner_id
+  // (CFSlotEntry.owner) of every L2 line. Physically a separate SRAM next to the directory instead of
+  // extra bits in the cc_dir words, but logically the same entry: indexed identically to the directory
+  // (row = set, one entry per way), and wiped to {x = 0, owner = 0} after reset exactly like cc_dir
+  // (sWipe; the engine accepts no request until the wipe is done). Keeping it out of cc_dir leaves the
+  // upstream Directory / MSHR datapath untouched: a live SPM line (x = 1) always has an INVALID directory
+  // entry, so normal lookups, victim hits and coherence probes never see it, and the normal flow never
+  // has to read or preserve is_spm / owner_id. Written only by this engine: x := 1 (+ owner) when a
+  // non-X slot converts, x := 0 (owner := 0) for every slot of the returned ways at the end of each set
+  // of a DEALLOC sweep.
   val tbl = SyncReadMem(nSets, Vec(nWays, new CFSlotEntry(cf.ownerBits)))
   val tblRen   = WireDefault(false.B)
   val tblRaddr = WireDefault(r.set)
@@ -215,10 +244,6 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   io.spm.resp.bits.off := respOff
   io.spm.convClean := convCleanP
   io.spm.convDirty := convDirtyP
-  // CacheFlex (TASK-22): forward progress of a DEALLOC / DL_CHK sweep, one pulse per completed set. The
-  // core uses it only to hold off its sim-only no-commit watchdog while the spm_deallocate is pending; a
-  // stalled sweep (quiesce, Put ack, DL_CHK beat never taken) stops the pulses and the watchdog fires.
-  io.spm.progress := state === sDlWr
   io.prepEvt.valid        := convCleanP || convDirtyP
   io.prepEvt.bits.set     := curSet
   io.prepEvt.bits.way     := curWay
@@ -266,15 +291,24 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
   val isWB   = r.kind === SpmKind.WB
   val isCPF  = r.kind === SpmKind.CP_FETCH
   val isTAG  = r.kind === SpmKind.TAG
-  val isCHK  = r.kind === SpmKind.CHK
   val isDL   = r.kind === SpmKind.DEALLOC
   val isDLC  = r.kind === SpmKind.DL_CHK
+
+  // CacheFlex (TASK-22): forward progress of a DEALLOC / DL_CHK sweep, one pulse per completed set. The
+  // core uses it only to hold off its sim-only no-commit watchdog while the spm_deallocate is pending; a
+  // stalled sweep (quiesce, Put ack, DL_CHK beat never taken) stops the pulses and the watchdog fires.
+  // CacheFlex (ISA_ABI v2): also one pulse per completed slot of a sweep (spill acked, wipe written,
+  // DL_CHK beat taken), so the worst-case gap is one spill, not a set of up to 7 spills.
+  val dlSlotDone = state === sDlWay && (step === 2.U || (step === 1.U && isDLC))
+  io.spm.progress := state === sDlWr || dlSlotDone
+  // CacheFlex (ISA_ABI v2): one pulse per live owned X slot written to the backing by DEALLOC(preserve)
+  // (spm_cnt_dealloc_spills), in the cycle its PutFullData has been acknowledged. Wipes never pulse.
+  io.spm.spill := state === sDlWay && step === 2.U && isDL && dlSpill(curWay)
 
   val (paTag, paSet, paOff) = params.parseAddress(r.pa)
   val lgBytes = OHToUInt(r.bytes(log2Ceil(slotBytes), 0))  // bytes is a power of two (asserted)
   val nInnerBeats = Mux(r.bytes <= innerBeat.U, 1.U, r.bytes >> log2Ceil(innerBeat))
   val nOuterBeats = Mux(r.bytes <= outerBeat.U, 1.U, r.bytes >> log2Ceil(outerBeat))
-  val ownerFault = slotEnt.x && slotEnt.owner =/= r.owner
 
   // WB / DEALLOC put source data: slot bytes starting at subOff (WB) or 0 (DEALLOC spill)
   val putShift = Mux(isDL, 0.U, r.subOff)
@@ -300,7 +334,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
     tblWaddr := curSet
     tblWmask := UIntToOH(curWay, nWays)
     tblWdata.foreach { e => e.x := true.B; e.owner := r.owner }
-    assert (!(slotEnt.x && slotEnt.owner =/= r.owner), "CacheFlex: TAG of a live slot owned by another owner")
+    assert (!slotEnt.x, "CacheFlex: owner stamp of a slot that is already X (owner_id is never re-stamped)")
   }
 
   // A PutFullData's AccessAck may arrive before its last beat was sent (SourceD acks after beat 0)
@@ -336,7 +370,8 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
         curSet := q.set
         curWay := q.way
         qSetR := q.set
-        val slotOp = q.kind === SpmKind.LD || q.kind === SpmKind.ST || q.kind === SpmKind.CP_COMMIT || q.kind === SpmKind.WB
+        val slotOp = q.kind === SpmKind.LD || q.kind === SpmKind.ST || q.kind === SpmKind.CP_COMMIT || q.kind === SpmKind.WB ||
+                     q.kind === SpmKind.TAG
         assert (!slotOp || io.spm.wayMap(q.way), "CacheFlex: SPM slot access to a way that is not in WAY_MAP")
         assert (!(q.kind === SpmKind.CP_FETCH) || !stageValid, "CacheFlex: CP staging entry reused before CP_COMMIT/CP_ABORT")
         assert (!(q.kind === SpmKind.CP_COMMIT) || stageValid, "CacheFlex: CP_COMMIT without a fetched staging entry")
@@ -362,7 +397,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
           curSet := 0.U
           state := sDlRd
         } .elsewhen (q.kind === SpmKind.LD || q.kind === SpmKind.ST || q.kind === SpmKind.CP_COMMIT ||
-                     q.kind === SpmKind.WB || q.kind === SpmKind.TAG || q.kind === SpmKind.CHK) {
+                     q.kind === SpmKind.WB || q.kind === SpmKind.TAG) {
           state := sTblRd
         } .otherwise {
           state := sResp // unknown kind: no effect
@@ -370,7 +405,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
       }
     }
 
-    // ---- slot-table lookup (owner rule, L2-e / §11)
+    // ---- slot-table lookup of this beat's slot (no owner rule in ISA_ABI v2: any owner's X slot proceeds)
     is (sTblRd) {
       tblRen := true.B
       tblRaddr := curSet
@@ -380,24 +415,15 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
       val e = tblRow(curWay)
       slotEnt := e
       wasX0 := !e.x
-      val fault = e.x && e.owner =/= r.owner
-      when (isCHK) {
-        val f = chkFault || fault
-        when (r.last) { chkFault := false.B; respond(Mux(f, SpmStatus.OWNER_FAULT, SpmStatus.OK)) }
-          .otherwise  { chkFault := f; state := sIdle }
-      } .elsewhen (isTAG) {
-        when (fault) { respond(SpmStatus.OWNER_FAULT) }
-          .otherwise {
-            when (!e.x) {
-              tblWen := true.B
-              tblWaddr := curSet
-              tblWmask := UIntToOH(curWay, nWays)
-              tblWdata.foreach { x => x.x := true.B; x.owner := r.owner }
-            }
-            respond(SpmStatus.OK)
-          }
-      } .elsewhen (fault) {
-        respond(SpmStatus.OWNER_FAULT) // zero effect (ISA-04); CP staging is kept for the abort
+      when (isTAG && e.x) {
+        respond(SpmStatus.OK)        // already X (whatever its owner): nothing to convert, owner_id unchanged
+      } .elsewhen (isLD && !r.tag && !e.x) {
+        // untagged read of a non-X slot: no conversion, no stamp, no data access; a slot reads as zero
+        // until it converts. A later TAG (or tagged op) converts it and counts the conversion once.
+        buf.foreach(_ := 0.U)
+        respData := true.B
+        respUntagged := true.B
+        respond(SpmStatus.OK)
       } .otherwise {
         holdA := true.B
         quiet := 0.U
@@ -500,8 +526,9 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
         is (0.U) { // PREPARE iff x == 0
           when (wasX0) { retPrep := sAfter; state := sDirRd }
         }
-        is (1.U) { // TAG for LD.tag / WB source (ST and CP_COMMIT tag after their write)
-          when (wasX0 && ((isLD && r.tag) || isWB)) { tagWrite() }
+        is (1.U) { // stamp for LD.tag / WB source / TAG (ST and CP_COMMIT stamp after their write)
+          when (wasX0 && ((isLD && r.tag) || isWB || isTAG)) { tagWrite() }
+          when (isTAG) { respond(SpmStatus.OK) }   // TAG of a non-X slot: PREPARE + stamp, no data access
         }
         is (2.U) { gotoRead(sAfter) }
         is (3.U) {
@@ -614,11 +641,10 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexParams, cfInnerSou
       state := sDlRow
     }
     is (sDlRow) {
-      // CacheFlex (TASK-8): DL_CHK candidates = live slots of wayMask owned by req.owner; DEALLOC
-      // candidates = every live slot of wayMask: spilled if owned by req.owner and PRESERVE, else wiped by
-      // zero-fill (L2-001 v1.6.0 §5.4 step 4). Only candidate ways are visited (priority-encoded), so a set
-      // without candidates costs 3 cycles: the DL_CHK + DEALLOC sweeps of one spm_deallocate must stay
-      // well inside BOOM's 2^14-cycle no-commit hang detector.
+      // DL_CHK candidates = live (X) slots of wayMask owned by req.owner; DEALLOC candidates = every live
+      // slot of wayMask: spilled if owned by req.owner and PRESERVE, else wiped by zero-fill (MICROARCH
+      // §2.5, ISA_ABI §2). Only candidate ways are visited (priority-encoded), so a set without candidates
+      // costs 3 cycles (sDlRd, sDlRow, sDlWr); progress pulses per set and per candidate slot.
       val live = VecInit((0 until nWays).map { w => r.wayMask(w) && tblRow(w).x }).asUInt
       val own  = VecInit((0 until nWays).map { w => tblRow(w).owner === r.owner }).asUInt
       val cm   = Mux(isDLC, live & own, live)

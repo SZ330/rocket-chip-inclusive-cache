@@ -10,6 +10,9 @@
  *    engine for the forced-way PREPARE lookup and the CP_FETCH hit check). It only issues when the
  *    scheduler is not reading and no directory write is pending, so it never perturbs the
  *    scheduler's read/bypass pipeline or the replacement LFSR.
+ * The CacheFlex per-line metadata (is_spm, owner_id; MICROARCH §2.1) is NOT stored in cc_dir: it lives in
+ * the CF engine's slot table (CacheFlexEngine.scala, `tbl`), the directory-entry extension indexed exactly
+ * like cc_dir (set x way) and wiped at reset like cc_dir. A live SPM line's cc_dir entry is INVALID.
  */
 
 package sifive.blocks.inclusivecache
