@@ -400,7 +400,7 @@ class CFEngine(params: InclusiveCacheParameters, cf: CacheFlexHwParams, cfInnerS
         r := q
         wt := false.B
         assert (!(q.kind === SpmKind.WB) || (q.bytes === slotBytes.U && q.subOff === 0.U && q.pa(log2Ceil(slotBytes)-1, 0) === 0.U),
-          "CacheFlex: WB must be one full, 64 B-aligned slot (ISA_ABI §4.1 bridge granularity)")
+          "CacheFlex: WB must be one full, 64 B-aligned slot (ISA_ABI section 4.1 bridge granularity)")
         step := 0.U
         respData := false.B
         respUntagged := false.B
