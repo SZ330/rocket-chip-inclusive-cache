@@ -35,6 +35,20 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // Control port
     val req = Flipped(Decoupled(new SinkXRequest(params)))
     val resp = Decoupled(new SourceXRequest(params))
+    // CacheFlex dedicated SPM port + core sideband (only when micro.cacheflex)
+    val cf = if (params.micro.cacheflex) Some(new Bundle {
+      val ap_req     = Flipped(Decoupled(new CacheFlexApReq))
+      val ap_resp    = Decoupled(new CacheFlexApResp)
+      val wayMap     = Input(UInt(params.cache.ways.W))
+      val owner      = Input(UInt(8.W))
+      val cmd_valid  = Input(Bool())
+      val cmd_bits   = Input(UInt(32.W))
+      val cmd_done   = Output(Bool())
+      val cmd_result = Output(UInt(32.W))
+      val convClean  = Output(UInt(64.W))
+      val convDirty  = Output(UInt(64.W))
+      val idle       = Output(Bool())
+    }) else None
   })
 
   val sourceA = Module(new SourceA(params))
@@ -49,7 +63,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   io.out.e <> sourceE.io.e
   io.in.b <> sourceB.io.b
   io.in.d <> sourceD.io.d
-  io.resp <> sourceX.io.x
 
   val sinkA = Module(new SinkA(params))
   val sinkC = Module(new SinkC(params))
@@ -159,14 +172,49 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   nestedwb.b_clr_dirty := select_bc && bc_mshr.io.schedule.bits.dir.valid
   nestedwb.c_set_dirty := select_c  &&  c_mshr.io.schedule.bits.dir.valid && c_mshr.io.schedule.bits.dir.bits.data.dirty
 
+  // CacheFlex: the engine injects flush (X-class) requests next to the control port's SinkX
+  val cfEngine = if (params.micro.cacheflex) Some(Module(new CacheFlexEngine(params))) else None
+  val engFlush = Wire(Decoupled(new FullRequest(params)))
+  val engFlushPending = RegInit(false.B)
+  val extFlushPending = RegInit(false.B)
+  engFlush.valid := false.B
+  engFlush.bits  := DontCare
+  cfEngine.foreach { e =>
+    engFlush.valid       := e.io.flushReq.valid && !extFlushPending && !engFlushPending
+    engFlush.bits.prio   := VecInit(1.U(3.W).asBools)
+    engFlush.bits.control:= true.B
+    engFlush.bits.opcode := 0.U
+    engFlush.bits.param  := 0.U
+    engFlush.bits.size   := params.offsetBits.U
+    engFlush.bits.source := params.inner.client.clients.map(_.sourceId.start).min.U
+    engFlush.bits.offset := 0.U
+    engFlush.bits.set    := e.io.flushReq.bits.set
+    engFlush.bits.tag    := e.io.flushReq.bits.tag
+    engFlush.bits.put    := 0.U
+    e.io.flushReq.ready  := engFlush.ready && !extFlushPending && !engFlushPending
+  }
+  val xValid = sinkX.io.req.valid && !engFlushPending || engFlush.valid
+  val xBits  = Mux(engFlush.valid, engFlush.bits, sinkX.io.req.bits)
+
   // Pick highest priority request
   val request = Wire(Decoupled(new FullRequest(params)))
-  request.valid := directory.io.ready && (sinkA.io.req.valid || sinkX.io.req.valid || sinkC.io.req.valid)
+  request.valid := directory.io.ready && (sinkA.io.req.valid || xValid || sinkC.io.req.valid)
   request.bits := Mux(sinkC.io.req.valid, sinkC.io.req.bits,
-                  Mux(sinkX.io.req.valid, sinkX.io.req.bits, sinkA.io.req.bits))
+                  Mux(xValid, xBits, sinkA.io.req.bits))
   sinkC.io.req.ready := directory.io.ready && request.ready
-  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid
-  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !sinkX.io.req.valid
+  engFlush.ready     := directory.io.ready && request.ready && !sinkC.io.req.valid
+  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !engFlush.valid && !engFlushPending
+  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !xValid
+
+  // control-port responses go to whoever issued the flush (only one flush is outstanding at a time)
+  when (engFlush.fire) { engFlushPending := true.B }
+  when (sinkX.io.req.fire) { extFlushPending := true.B }
+  io.resp.valid := sourceX.io.x.valid && !engFlushPending
+  io.resp.bits  := sourceX.io.x.bits
+  sourceX.io.x.ready := Mux(engFlushPending, true.B, io.resp.ready)
+  when (sourceX.io.x.fire) {
+    when (engFlushPending) { engFlushPending := false.B } .otherwise { extFlushPending := false.B }
+  }
 
   // If no MSHR has been assigned to this set, we need to allocate one
   val setMatches = Cat(mshrs.map { m => m.io.status.valid && m.io.status.bits.set === request.bits.set }.reverse)
@@ -262,9 +310,46 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val alloc_uses_directory = request.valid && request_alloc_cases
 
   // When a request goes through, it will need to hit the Directory
-  directory.io.read.valid := mshr_uses_directory || alloc_uses_directory
+  val schedDirRead = mshr_uses_directory || alloc_uses_directory
+  val engDirFire = WireInit(false.B)
+  directory.io.read.valid := schedDirRead || engDirFire
   directory.io.read.bits.set := Mux(mshr_uses_directory_for_lb, scheduleSet,          request.bits.set)
   directory.io.read.bits.tag := Mux(mshr_uses_directory_for_lb, requests.io.data.tag, request.bits.tag)
+  directory.io.spmWays := 0.U
+  cfEngine.foreach { e =>
+    val cf = io.cf.get
+    // CacheFlex: the engine may read the directory (raw per-way entries) in cycles the scheduler does not
+    e.io.dirReq.ready := !schedDirRead && directory.io.ready
+    engDirFire := e.io.dirReq.fire
+    when (!schedDirRead) {
+      directory.io.read.bits.set := e.io.dirReq.bits
+      directory.io.read.bits.tag := 0.U
+    }
+    val e1 = RegNext(engDirFire, false.B)
+    val e2 = if (params.micro.dirReg) RegNext(e1, false.B) else e1
+    e.io.dirResp.valid := e2
+    e.io.dirResp.bits  := directory.io.raw
+    e.io.dirWritePending := directory.io.writePending
+    e.io.setBusy := mshrs.map(m => m.io.status.valid && m.io.status.bits.set === e.io.querySet).reduce(_||_)
+    e.io.flushResp.valid := sourceX.io.x.fire && engFlushPending
+    e.io.flushResp.bits  := sourceX.io.x.bits.fail
+    e.io.releaseSeen.valid      := sourceC.io.req.fire && sourceC.io.req.bits.opcode(1)  // Release / ReleaseData
+    e.io.releaseSeen.bits.set   := sourceC.io.req.bits.set
+    e.io.releaseSeen.bits.tag   := sourceC.io.req.bits.tag
+    e.io.releaseSeen.bits.dirty := sourceC.io.req.bits.opcode === TLMessages.ReleaseData
+    directory.io.spmWays := cf.wayMap
+    e.io.wayMap    := cf.wayMap
+    e.io.owner     := cf.owner
+    e.io.cmd_valid := cf.cmd_valid
+    e.io.cmd_bits  := cf.cmd_bits
+    cf.cmd_done    := e.io.cmd_done
+    cf.cmd_result  := e.io.cmd_result
+    cf.convClean   := e.io.convClean
+    cf.convDirty   := e.io.convDirty
+    cf.idle        := e.io.idle
+    e.io.ap_req  <> cf.ap_req
+    cf.ap_resp   <> e.io.ap_resp
+  }
 
   // Enqueue the request if not bypassed directly into an MSHR
   requests.io.push.valid := request.valid && queue && !bypassQueue
@@ -335,6 +420,14 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   bankedStore.io.sourceD_wadr <> sourceD.io.bs_wadr
   bankedStore.io.sourceD_wdat := sourceD.io.bs_wdat
   sourceC.io.bs_dat := bankedStore.io.sourceC_dat
+  bankedStore.io.spm_adr.valid := false.B
+  bankedStore.io.spm_adr.bits  := DontCare
+  bankedStore.io.spm_wdat      := DontCare
+  cfEngine.foreach { e =>
+    bankedStore.io.spm_adr <> e.io.bs_adr
+    bankedStore.io.spm_wdat := e.io.bs_wdat
+    e.io.bs_rdat := bankedStore.io.spm_rdat
+  }
   sourceD.io.bs_rdat := bankedStore.io.sourceD_rdat
 
   // SourceD data hazard interlock

@@ -60,6 +60,11 @@ class Directory(params: InclusiveCacheParameters) extends Module
     val read   = Flipped(Valid(new DirectoryRead(params))) // sees same-cycle write
     val result = Valid(new DirectoryResult(params))
     val ready  = Bool() // reset complete; can enable access
+    // CacheFlex: ways converted to SPM never receive new allocations (victim masking)
+    val spmWays      = Input(UInt(params.cache.ways.W))
+    // CacheFlex: raw per-way entries of the last read (valid together with result.valid)
+    val raw          = Output(Vec(params.cache.ways, new DirectoryEntry(params)))
+    val writePending = Output(Bool())
   })
 
   val codeBits = new DirectoryEntry(params).getWidth
@@ -116,17 +121,26 @@ class Directory(params: InclusiveCacheParameters) extends Module
   val victimSums = Seq.tabulate(params.cache.ways) { i => ((1 << InclusiveCacheParameters.lfsrBits)*i / params.cache.ways).U }
   val victimLTE  = Cat(victimSums.map { _ <= victimLFSR }.reverse)
   val victimSimp = Cat(0.U(1.W), victimLTE(params.cache.ways-1, 1), 1.U(1.W))
-  val victimWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
-  val victimWay = OHToUInt(victimWayOH)
+  val victimWayOH_raw = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
+  val victimWay_raw = OHToUInt(victimWayOH_raw)
+  // CacheFlex victim masking: rotate to the first way at or after the random pick that is not an SPM way
+  require(isPow2(params.cache.ways))
+  val allowedWays = ~io.spmWays & ((BigInt(1) << params.cache.ways) - 1).U
+  val allowedRot  = (Cat(allowedWays, allowedWays) >> victimWay_raw)(params.cache.ways-1, 0)
+  val victimWay   = Mux(allowedWays.orR, (victimWay_raw +& PriorityEncoder(allowedRot))(params.wayBits-1, 0), victimWay_raw)
+  val victimWayOH = UIntToOH(victimWay, params.cache.ways)
+  assert (!(ren2 && allowedWays.orR) || (victimWayOH & io.spmWays) === 0.U, "CacheFlex: victim chosen in an SPM way")
   assert (!ren2 || victimLTE(0) === 1.U)
   assert (!ren2 || ((victimSimp >> 1) & ~victimSimp) === 0.U) // monotone
-  assert (!ren2 || PopCount(victimWayOH) === 1.U)
+  assert (!ren2 || PopCount(victimWayOH_raw) === 1.U)
 
   val setQuash = bypass_valid && bypass.set === set
   val tagMatch = bypass.data.tag === tag
   val wayMatch = bypass.way === victimWay
 
   val ways = regout.map(d => d.asTypeOf(new DirectoryEntry(params)))
+  io.raw := VecInit(ways)
+  io.writePending := write.valid
   val hits = Cat(ways.zipWithIndex.map { case (w, i) =>
     w.tag === tag && w.state =/= INVALID && (!setQuash || i.U =/= bypass.way)
   }.reverse)

@@ -120,7 +120,8 @@ case class InclusiveCacheMicroParameters(
   portFactor: Int = 4,  // numSubBanks = (widest TL port * portFactor) / writeBytes
   dirReg:     Boolean = false,
   innerBuf:   InclusiveCachePortParameters = InclusiveCachePortParameters.fullC, // or none
-  outerBuf:   InclusiveCachePortParameters = InclusiveCachePortParameters.full)   // or flowAE
+  outerBuf:   InclusiveCachePortParameters = InclusiveCachePortParameters.full,   // or flowAE
+  cacheflex:  Boolean = false) // CacheFlex: L2 way repurposing into SPM
 {
   require (writeBytes > 0 && isPow2(writeBytes))
   require (memCycles > 0)

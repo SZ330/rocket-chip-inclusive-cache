@@ -39,7 +39,8 @@ case class InclusiveCacheParams(
   bufInnerInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.fullC,
   bufInnerExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.flowAD,
   bufOuterInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.full,
-  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none)
+  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none,
+  cacheflex: Boolean = false)
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
 
@@ -48,9 +49,11 @@ class WithInclusiveCache(
   capacityKB: Int = 512,
   outerLatencyCycles: Int = 40,
   subBankingFactor: Int = 4,
-  hintsSkipProbe: Boolean = false
+  hintsSkipProbe: Boolean = false,
+  cacheflex: Boolean = false
 ) extends Config((site, here, up) => {
   case InclusiveCacheKey => InclusiveCacheParams(
+      cacheflex = cacheflex,
       sets = (capacityKB * 1024)/(site(CacheBlockBytes) * nWays * up(BankedL2Key, site).nBanks),
       ways = nWays,
       memCycles = outerLatencyCycles,
@@ -71,7 +74,8 @@ class WithInclusiveCache(
       bufInnerInterior,
       bufInnerExterior,
       bufOuterInterior,
-      bufOuterExterior) = p(InclusiveCacheKey)
+      bufOuterExterior,
+      cacheflex) = p(InclusiveCacheKey)
 
     val l2 = LazyModule(new InclusiveCache(
       CacheParameters(
@@ -86,10 +90,12 @@ class WithInclusiveCache(
         portFactor = portFactor,
         memCycles = memCycles,
         innerBuf = bufInnerInterior,
-        outerBuf = bufOuterInterior),
+        outerBuf = bufOuterInterior,
+        cacheflex = cacheflex),
       Some(InclusiveCacheControlParameters(
         address = InclusiveCacheParameters.L2ControlAddress,
-        beatBytes = cbus.beatBytes))))
+        beatBytes = cbus.beatBytes)),
+      cacheflexBeatBytes = cbus.beatBytes))
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =
@@ -126,6 +132,10 @@ class WithInclusiveCache(
 
     l2.ctlnode.foreach {
       _ := cbus.coupleTo("l2_ctrl") { TLBuffer(1) := TLFragmenter(cbus) := _ }
+    }
+    // CacheFlex dedicated SPM port
+    l2.spmnode.foreach {
+      _ := cbus.coupleTo("cacheflex_spm") { TLBuffer(1) := TLFragmenter(cbus) := _ }
     }
 
     ElaborationArtefacts.add("l2.json", l2.module.json)

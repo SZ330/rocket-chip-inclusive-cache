@@ -26,11 +26,14 @@ import freechips.rocketchip.diplomacy._
 
 import freechips.rocketchip.regmapper._
 import freechips.rocketchip.tilelink._
+import chisel3.util.experimental.BoringUtils
+import cacheflex.CacheFlexParams
 
 class InclusiveCache(
   val cache: CacheParameters,
   val micro: InclusiveCacheMicroParameters,
-  control: Option[InclusiveCacheControlParameters] = None
+  control: Option[InclusiveCacheControlParameters] = None,
+  cacheflexBeatBytes: Int = 8
   )(implicit p: Parameters)
     extends LazyModule
 {
@@ -103,6 +106,21 @@ class InclusiveCache(
     device      = device,
     concurrency = 1, // Only one flush at a time (else need to track who answers)
     beatBytes   = c.beatBytes)}
+
+  // CacheFlex: dedicated SPM port (uncached TL window that maps straight onto the SPM-mode L2 ways)
+  val spmdevice = new SimpleDevice("cacheflex-spm", Seq("cacheflex,spm0"))
+  val spmnode = if (micro.cacheflex) Some(TLManagerNode(Seq(TLSlavePortParameters.v1(
+    managers = Seq(TLSlaveParameters.v1(
+      address            = Seq(AddressSet(CacheFlexParams.SPM_APERTURE_BASE, CacheFlexParams.SPM_APERTURE_SIZE - 1)),
+      resources          = spmdevice.reg("mem"),
+      regionType         = RegionType.UNCACHED,
+      executable         = false,
+      supportsGet        = TransferSizes(1, cacheflexBeatBytes),
+      supportsPutFull    = TransferSizes(1, cacheflexBeatBytes),
+      supportsPutPartial = TransferSizes(1, cacheflexBeatBytes),
+      fifoId             = Some(0))),
+    beatBytes  = cacheflexBeatBytes,
+    minLatency = 1)))) else None
 
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
@@ -209,6 +227,54 @@ class InclusiveCache(
       out.c.bits.address := params.restoreAddress(scheduler.io.out.c.bits.address)
 
       scheduler
+    }
+
+    // ---------------- CacheFlex wiring ----------------
+    spmnode.foreach { n =>
+      require(mods.size == 1, "CacheFlex supports a single L2 bank (1024 sets)")
+      require(cacheflexBeatBytes == 8)
+      val cf = mods.head.io.cf.get
+      val (in, edge) = n.in(0)
+      val busy    = RegInit(false.B)
+      val rSource = Reg(UInt(edge.bundle.sourceBits.W))
+      val rSize   = Reg(UInt(edge.bundle.sizeBits.W))
+      val rIsGet  = Reg(Bool())
+      cf.ap_req.valid       := in.a.valid && !busy
+      in.a.ready            := cf.ap_req.ready && !busy
+      cf.ap_req.bits.write  := in.a.bits.opcode =/= TLMessages.Get
+      cf.ap_req.bits.offset := in.a.bits.address - CacheFlexParams.SPM_APERTURE_BASE.U
+      cf.ap_req.bits.data   := in.a.bits.data
+      cf.ap_req.bits.mask   := in.a.bits.mask
+      when (in.a.fire) {
+        busy    := true.B
+        rSource := in.a.bits.source
+        rSize   := in.a.bits.size
+        rIsGet  := in.a.bits.opcode === TLMessages.Get
+      }
+      in.d.valid := cf.ap_resp.valid
+      cf.ap_resp.ready := in.d.ready
+      in.d.bits := Mux(rIsGet,
+        edge.AccessAck(rSource, rSize, cf.ap_resp.bits.data, cf.ap_resp.bits.error, false.B),
+        edge.AccessAck(rSource, rSize, cf.ap_resp.bits.error))
+      when (in.d.fire) { busy := false.B }
+      in.b.valid := false.B
+      in.c.ready := true.B
+      in.e.ready := true.B
+
+      // sideband to/from the BOOM CacheFlex unit (same 100 MHz clock as the tile)
+      val wayMap   = Wire(UInt(8.W));  wayMap   := 0.U; BoringUtils.addSink(wayMap,   "cacheflex_way_map")
+      val owner    = Wire(UInt(8.W));  owner    := 0.U; BoringUtils.addSink(owner,    "cacheflex_owner")
+      val cmdValid = Wire(UInt(1.W));  cmdValid := 0.U; BoringUtils.addSink(cmdValid, "cacheflex_cmd_valid")
+      val cmdBits  = Wire(UInt(32.W)); cmdBits  := 0.U; BoringUtils.addSink(cmdBits,  "cacheflex_cmd_bits")
+      cf.wayMap    := wayMap
+      cf.owner     := owner
+      cf.cmd_valid := cmdValid.asBool
+      cf.cmd_bits  := cmdBits
+      val cmdDone  = Wire(UInt(1.W));  cmdDone := cf.cmd_done;   BoringUtils.addSource(cmdDone, "cacheflex_cmd_done")
+      val cmdRes   = Wire(UInt(32.W)); cmdRes  := cf.cmd_result; BoringUtils.addSource(cmdRes,  "cacheflex_cmd_result")
+      val cClean   = Wire(UInt(64.W)); cClean  := cf.convClean;  BoringUtils.addSource(cClean,  "cacheflex_conv_clean")
+      val cDirty   = Wire(UInt(64.W)); cDirty  := cf.convDirty;  BoringUtils.addSource(cDirty,  "cacheflex_conv_dirty")
+      val eIdle    = Wire(UInt(1.W));  eIdle   := cf.idle;       BoringUtils.addSource(eIdle,   "cacheflex_engine_idle")
     }
 
     def json = s"""{"banks":[${mods.map(_.json).mkString(",")}]}"""
