@@ -72,6 +72,17 @@ class InclusiveCache(
     }
   }
 
+  // CacheFlex: the L2 additionally claims the internal SPM aperture, served by its CacheFlex engine
+  val cacheflex = p(freechips.rocketchip.cacheflex.CacheFlexL2Key)
+  val apertureManager = cacheflex.toSeq.map { c => TLSlaveParameters.v1(
+    address            = Seq(AddressSet(c.apertureBase, c.apertureSize - 1)),
+    regionType         = RegionType.UNCACHED,
+    executable         = false,
+    supportsGet        = TransferSizes(1, cache.blockBytes),
+    supportsPutFull    = TransferSizes(1, cache.blockBytes),
+    supportsPutPartial = TransferSizes(1, cache.blockBytes),
+    fifoId             = None) }
+
   val node: TLAdapterNode = TLAdapterNode(
     clientFn  = { _ => TLClientPortParameters(Seq(TLClientParameters(
       name          = s"L${cache.level} InclusiveCache",
@@ -92,7 +103,7 @@ class InclusiveCache(
         supportsHint       = access,
         alwaysGrantsT      = false,
         fifoId             = None)
-      },
+      } ++ apertureManager,
       beatBytes  = cache.beatBytes,
       endSinkId  = InclusiveCacheParameters.all_mshrs(cache, micro),
       minLatency = 2)
@@ -183,7 +194,9 @@ class InclusiveCache(
       }
 
       val params = InclusiveCacheParameters(cache, micro, control.isDefined, edgeIn, edgeOut)
-      val scheduler = Module(new InclusiveCacheBankScheduler(params)).suggestName("inclusive_cache_bank_sched")
+      require(cacheflex.isEmpty || node.in.size == 1, "CacheFlex supports a single L2 bank")
+      val scheduler = Module(new InclusiveCacheBankScheduler(params,
+        cacheflex.map(c => (c.apertureBase, c.apertureSize)))).suggestName("inclusive_cache_bank_sched")
 
       scheduler.io.in <> in
       out <> scheduler.io.out

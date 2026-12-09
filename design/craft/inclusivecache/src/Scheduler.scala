@@ -24,7 +24,7 @@ import freechips.rocketchip.diplomacy.AddressSet
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
 
-class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Module
+class InclusiveCacheBankScheduler(params: InclusiveCacheParameters, cacheflex: Option[(BigInt, BigInt)] = None) extends Module
 {
   val io = IO(new Bundle {
     val in = Flipped(TLBundle(params.inner.bundle))
@@ -48,8 +48,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   io.out.c <> sourceC.io.c
   io.out.e <> sourceE.io.e
   io.in.b <> sourceB.io.b
-  io.in.d <> sourceD.io.d
-  io.resp <> sourceX.io.x
 
   val sinkA = Module(new SinkA(params))
   val sinkC = Module(new SinkC(params))
@@ -57,11 +55,57 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val sinkE = Module(new SinkE(params))
   val sinkX = Module(new SinkX(params))
 
-  sinkA.io.a <> io.in.a
   sinkC.io.c <> io.in.c
   sinkE.io.e <> io.in.e
   sinkD.io.d <> io.out.d
-  sinkX.io.x <> io.req
+
+  // ------------------------------------------------------------------ CacheFlex engine (optional)
+  val cfe = cacheflex.map { case (base, size) => Module(new CacheFlexEngine(params, base, size)) }
+  val apHit = cacheflex.map { case (base, size) =>
+    io.in.a.bits.address >= base.U && io.in.a.bits.address < (base + size).U }.getOrElse(false.B)
+  val cfBlockA   = cfe.map(_.io.block_a).getOrElse(false.B)
+  val cfDirBlock = cfe.map(_.io.dir_block).getOrElse(false.B)
+  // block normal A traffic only at a message boundary (never in the middle of a multi-beat Put)
+  val aFirst = params.inner.first(io.in.a)
+  val aGate = cfBlockA && aFirst
+  sinkA.io.a.valid := io.in.a.valid && !apHit && !aGate
+  sinkA.io.a.bits  := io.in.a.bits
+  io.in.a.ready := Mux(apHit, cfe.map(_.io.a.ready).getOrElse(false.B), sinkA.io.a.ready && !aGate)
+  cfe.foreach { e =>
+    e.io.a.valid := io.in.a.valid && apHit
+    e.io.a.bits  := io.in.a.bits
+  }
+
+  // D channel: normal SourceD responses and CacheFlex aperture responses (message-atomic arbitration)
+  cfe match {
+    case Some(e) => TLArbiter.lowest(params.inner, io.in.d, sourceD.io.d, e.io.d)
+    case None    => io.in.d <> sourceD.io.d
+  }
+
+  // X channel: external flush requests and CacheFlex conversion flushes share SinkX / SourceX
+  cfe match {
+    case Some(e) =>
+      val extPending = RegInit(false.B)
+      val engPending = RegInit(false.B)
+      val engSel = e.io.flush.valid && !extPending && !engPending
+      sinkX.io.x.valid := Mux(engSel, true.B, io.req.valid && !engPending && !e.io.flush.valid)
+      sinkX.io.x.bits  := Mux(engSel, e.io.flush.bits, io.req.bits)
+      e.io.flush.ready := engSel && sinkX.io.x.ready
+      io.req.ready := !engSel && !engPending && !e.io.flush.valid && sinkX.io.x.ready
+      when (e.io.flush.fire) { engPending := true.B }
+      when (io.req.fire)     { extPending := true.B }
+      e.io.flush_resp.valid := sourceX.io.x.valid && engPending
+      e.io.flush_resp.bits  := sourceX.io.x.bits
+      io.resp.valid := sourceX.io.x.valid && !engPending
+      io.resp.bits  := sourceX.io.x.bits
+      sourceX.io.x.ready := Mux(engPending, e.io.flush_resp.ready, io.resp.ready)
+      when (sourceX.io.x.fire) {
+        when (engPending) { engPending := false.B } .otherwise { extPending := false.B }
+      }
+    case None =>
+      sinkX.io.x <> io.req
+      io.resp <> sourceX.io.x
+  }
 
   io.out.b.ready := true.B // disconnected
 
@@ -161,12 +205,12 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
 
   // Pick highest priority request
   val request = Wire(Decoupled(new FullRequest(params)))
-  request.valid := directory.io.ready && (sinkA.io.req.valid || sinkX.io.req.valid || sinkC.io.req.valid)
+  request.valid := directory.io.ready && (sinkA.io.req.valid || sinkX.io.req.valid || sinkC.io.req.valid) && !cfDirBlock
   request.bits := Mux(sinkC.io.req.valid, sinkC.io.req.bits,
                   Mux(sinkX.io.req.valid, sinkX.io.req.bits, sinkA.io.req.bits))
-  sinkC.io.req.ready := directory.io.ready && request.ready
-  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid
-  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !sinkX.io.req.valid
+  sinkC.io.req.ready := directory.io.ready && request.ready && !cfDirBlock
+  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !cfDirBlock
+  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !sinkX.io.req.valid && !cfDirBlock
 
   // If no MSHR has been assigned to this set, we need to allocate one
   val setMatches = Cat(mshrs.map { m => m.io.status.valid && m.io.status.bits.set === request.bits.set }.reverse)
@@ -262,9 +306,17 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val alloc_uses_directory = request.valid && request_alloc_cases
 
   // When a request goes through, it will need to hit the Directory
-  directory.io.read.valid := mshr_uses_directory || alloc_uses_directory
-  directory.io.read.bits.set := Mux(mshr_uses_directory_for_lb, scheduleSet,          request.bits.set)
+  val schedDirRead = mshr_uses_directory || alloc_uses_directory
+  val cfDirRead = cfe.map(e => e.io.dir_read.valid && !schedDirRead).getOrElse(false.B)
+  directory.io.read.valid := schedDirRead || cfDirRead
+  directory.io.read.bits.set := Mux(cfDirRead, cfe.map(_.io.dir_read.bits).getOrElse(0.U),
+                                Mux(mshr_uses_directory_for_lb, scheduleSet,          request.bits.set))
   directory.io.read.bits.tag := Mux(mshr_uses_directory_for_lb, requests.io.data.tag, request.bits.tag)
+  cfe.foreach { e =>
+    e.io.dir_read.ready := !schedDirRead
+    e.io.dir_resp.valid := params.dirReg(RegNext(cfDirRead, false.B))
+    e.io.dir_resp.bits  := directory.io.raw
+  }
 
   // Enqueue the request if not bypassed directly into an MSHR
   requests.io.push.valid := request.valid && queue && !bypassQueue
@@ -324,6 +376,22 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   sourceD.io.pb_beat := sinkA.io.pb_beat
   sinkC.io.rel_pop <> sourceD.io.rel_pop
   sourceD.io.rel_beat := sinkC.io.rel_beat
+
+  // CacheFlex engine: quiescence, victim masking, dirty-release snoop, SPM BankedStore port
+  directory.io.waymap := cfe.map(_.io.waymap).getOrElse(0.U)
+  cfe match {
+    case Some(e) =>
+      e.io.quiet := !mshr_validOH.orR
+      e.io.c_dirty.valid := sourceC.io.req.fire && sourceC.io.req.bits.dirty
+      e.io.c_dirty.bits  := sourceC.io.req.bits.set
+      bankedStore.io.spm_adr <> e.io.bs_adr
+      bankedStore.io.spm_wdat := e.io.bs_wdat
+      e.io.bs_rdat := bankedStore.io.spm_rdat
+    case None =>
+      bankedStore.io.spm_adr.valid := false.B
+      bankedStore.io.spm_adr.bits := DontCare
+      bankedStore.io.spm_wdat := DontCare
+  }
 
   // BankedStore ports
   bankedStore.io.sinkC_adr <> sinkC.io.bs_adr

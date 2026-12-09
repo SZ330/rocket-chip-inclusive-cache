@@ -60,6 +60,9 @@ class Directory(params: InclusiveCacheParameters) extends Module
     val read   = Flipped(Valid(new DirectoryRead(params))) // sees same-cycle write
     val result = Valid(new DirectoryResult(params))
     val ready  = Bool() // reset complete; can enable access
+    // CacheFlex: ways in SPM mode are never chosen as victims; raw per-way view of the read set
+    val waymap = Input(UInt(params.cache.ways.W))
+    val raw    = Output(Vec(params.cache.ways, new DirectoryEntry(params)))
   })
 
   val codeBits = new DirectoryEntry(params).getWidth
@@ -116,17 +119,31 @@ class Directory(params: InclusiveCacheParameters) extends Module
   val victimSums = Seq.tabulate(params.cache.ways) { i => ((1 << InclusiveCacheParameters.lfsrBits)*i / params.cache.ways).U }
   val victimLTE  = Cat(victimSums.map { _ <= victimLFSR }.reverse)
   val victimSimp = Cat(0.U(1.W), victimLTE(params.cache.ways-1, 1), 1.U(1.W))
-  val victimWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
-  val victimWay = OHToUInt(victimWayOH)
+  val randWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
+  val randWay = OHToUInt(randWayOH)
   assert (!ren2 || victimLTE(0) === 1.U)
   assert (!ren2 || ((victimSimp >> 1) & ~victimSimp) === 0.U) // monotone
-  assert (!ren2 || PopCount(victimWayOH) === 1.U)
+  assert (!ren2 || PopCount(randWayOH) === 1.U)
+
+  // CacheFlex masked victim selection: candidates are the normal-mode ways (WAY_MAP[w] == 0, at least one
+  // always exists); prefer an invalid candidate, else the first candidate at or after the random way.
+  val nWays = params.cache.ways
+  val cand = ~io.waymap & ((BigInt(1) << nWays) - 1).U(nWays.W)
+  val ways_pre = regout.map(d => d.asTypeOf(new DirectoryEntry(params)))
+  val invalidCand = cand & Cat(ways_pre.map(_.state === INVALID).reverse)
+  val rot = (Cat(cand, cand) >> randWay)(nWays-1, 0)
+  val rotIdx = PriorityEncoder(rot)
+  val rotWay = (randWay +& rotIdx)(log2Ceil(nWays)-1, 0)
+  val victimWay = Mux(invalidCand.orR, PriorityEncoder(invalidCand), rotWay)
+  val victimWayOH = UIntToOH(victimWay, nWays)
+  assert (!ren2 || cand =/= 0.U, "CacheFlex: no normal-mode way left for replacement")
 
   val setQuash = bypass_valid && bypass.set === set
   val tagMatch = bypass.data.tag === tag
   val wayMatch = bypass.way === victimWay
 
-  val ways = regout.map(d => d.asTypeOf(new DirectoryEntry(params)))
+  val ways = ways_pre
+  io.raw := VecInit(ways.zipWithIndex.map { case (w, i) => Mux(setQuash && bypass.way === i.U, bypass.data, w) })
   val hits = Cat(ways.zipWithIndex.map { case (w, i) =>
     w.tag === tag && w.state =/= INVALID && (!setQuash || i.U =/= bypass.way)
   }.reverse)
