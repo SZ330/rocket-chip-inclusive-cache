@@ -93,6 +93,8 @@ class SinkA(params: InclusiveCacheParameters) extends Module
   io.req.bits.set    := set
   io.req.bits.tag    := tag
   io.req.bits.put    := put
+  io.req.bits.spm    := false.B
+  io.req.bits.spmWay := 0.U
 
   putbuffer.io.push.bits.index := put
   putbuffer.io.push.bits.data.data    := a.bits.data

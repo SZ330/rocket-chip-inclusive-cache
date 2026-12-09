@@ -39,9 +39,15 @@ case class InclusiveCacheParams(
   bufInnerInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.fullC,
   bufInnerExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.flowAD,
   bufOuterInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.full,
-  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none)
+  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none,
+  cacheflex: Boolean = false) // CacheFlex way repurposing (SPM window + spill port + control registers)
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
+
+// CacheFlex: enable way repurposing in the (already configured) InclusiveCache
+class WithInclusiveCacheFlex extends Config((site, here, up) => {
+  case InclusiveCacheKey => up(InclusiveCacheKey, site).copy(cacheflex = true)
+})
 
 class WithInclusiveCache(
   nWays: Int = 8,
@@ -71,7 +77,8 @@ class WithInclusiveCache(
       bufInnerInterior,
       bufInnerExterior,
       bufOuterInterior,
-      bufOuterExterior) = p(InclusiveCacheKey)
+      bufOuterExterior,
+      cacheflex) = p(InclusiveCacheKey)
 
     val l2 = LazyModule(new InclusiveCache(
       CacheParameters(
@@ -89,7 +96,12 @@ class WithInclusiveCache(
         outerBuf = bufOuterInterior),
       Some(InclusiveCacheControlParameters(
         address = InclusiveCacheParameters.L2ControlAddress,
-        beatBytes = cbus.beatBytes))))
+        beatBytes = cbus.beatBytes)),
+      cacheflex = cacheflex))
+
+    // CacheFlex: SPM window manager and spill client hang off the system bus
+    l2.spmNode.foreach { n => n := sbus.coupleTo("l2_cacheflex_spm") { TLBuffer() := _ } }
+    l2.spmMasterNode.foreach { n => sbus.coupleFrom("l2_cacheflex_spill") { _ := TLBuffer() := n } }
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =

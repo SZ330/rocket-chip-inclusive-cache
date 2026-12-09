@@ -23,6 +23,10 @@ import chisel3.util._
 class SinkXRequest(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
   val address = UInt(params.inner.bundle.addressBits.W)
+  // CacheFlex forced-way eviction (address unused)
+  val spm     = Bool()
+  val set     = UInt(params.setBits.W)
+  val way     = UInt(params.wayBits.W)
 }
 
 class SinkX(params: InclusiveCacheParameters) extends Module
@@ -48,7 +52,9 @@ class SinkX(params: InclusiveCacheParameters) extends Module
   // However, it must be a legal source, otherwise assertions might spuriously fire.
   io.req.bits.source := params.inner.client.clients.map(_.sourceId.start).min.U
   io.req.bits.offset := 0.U
-  io.req.bits.set    := set
-  io.req.bits.tag    := tag
+  io.req.bits.set    := Mux(x.bits.spm, x.bits.set, set)
+  io.req.bits.tag    := Mux(x.bits.spm, 0.U, tag)
   io.req.bits.put    := 0.U
+  io.req.bits.spm    := x.bits.spm
+  io.req.bits.spmWay := x.bits.way
 }

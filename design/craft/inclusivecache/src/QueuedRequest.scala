@@ -30,6 +30,10 @@ class QueuedRequest(params: InclusiveCacheParameters) extends InclusiveCacheBund
   val tag    = UInt(params.tagBits.W)
   val offset = UInt(params.offsetBits.W)
   val put    = UInt(params.putBits.W)
+  // CacheFlex: a forced-way control (X) request that evicts whatever normal line occupies (set, spmWay)
+  // (lazy first-touch conversion). The tag field is meaningless for such requests.
+  val spm    = Bool()
+  val spmWay = UInt(params.wayBits.W)
 }
 
 class FullRequest(params: InclusiveCacheParameters) extends QueuedRequest(params)

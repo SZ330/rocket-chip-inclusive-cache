@@ -26,11 +26,13 @@ import freechips.rocketchip.diplomacy._
 
 import freechips.rocketchip.regmapper._
 import freechips.rocketchip.tilelink._
+import sifive.blocks.inclusivecache.cacheflex.{CacheFlexParams => CFP}
 
 class InclusiveCache(
   val cache: CacheParameters,
   val micro: InclusiveCacheMicroParameters,
-  control: Option[InclusiveCacheControlParameters] = None
+  control: Option[InclusiveCacheControlParameters] = None,
+  val cacheflex: Boolean = false
   )(implicit p: Parameters)
     extends LazyModule
 {
@@ -104,6 +106,27 @@ class InclusiveCache(
     concurrency = 1, // Only one flush at a time (else need to track who answers)
     beatBytes   = c.beatBytes)}
 
+  // ------------------------------------------------------------------ CacheFlex ports
+  // Dedicated SPM port: an uncached manager covering the physical L2 way window
+  // (base + way*wayBytes + set*blockBytes); requests go straight to the BankedStore.
+  val spmNode = if (!cacheflex) None else Some(TLManagerNode(Seq(TLSlavePortParameters.v1(
+    managers = Seq(TLSlaveParameters.v1(
+      address            = Seq(AddressSet(CFP.SPM_WINDOW_BASE, cache.sizeBytes - 1)),
+      resources          = new SimpleDevice("cacheflex-spm", Seq("cacheflex,spm-window")).reg("mem"),
+      regionType         = RegionType.UNCACHED,
+      executable         = false,
+      supportsGet        = TransferSizes(1, cache.blockBytes),
+      supportsPutFull    = TransferSizes(1, cache.blockBytes),
+      supportsPutPartial = TransferSizes(1, cache.blockBytes),
+      fifoId             = Some(0),
+      mayDenyGet         = true,
+      mayDenyPut         = true)),
+    beatBytes  = cache.beatBytes,
+    minLatency = 1))))
+  // Spill client: dealloc(preserve) writes SPM slots back to memory coherently through the system bus
+  val spmMasterNode = if (!cacheflex) None else Some(TLClientNode(Seq(TLMasterPortParameters.v1(
+    clients = Seq(TLMasterParameters.v1(name = "l2-cacheflex-spill", sourceId = IdRange(0, 1)))))))
+
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
 
@@ -163,12 +186,48 @@ class InclusiveCache(
     val lgBlockBytesR = RegField.r(8, log2Ceil(cache.blockBytes).U, RegFieldDesc("lgBlockBytes",
       "Base-2 logarithm of the bytes per cache block", reset=Some(log2Ceil(cache.blockBytes))))
 
+    // CacheFlex control registers (written by the core's CacheFlex unit)
+    val cfWayMap  = RegInit(0.U(cache.ways.W))
+    val cfOwner   = RegInit(0.U(8.W))
+    val cfBacking = RegInit(0.U(64.W))
+    val cfCmdBusy = RegInit(false.B) // accepted command, engine working
+    val cfCmdSent = RegInit(false.B) // handed to the engine
+    val cfCmdOut  = RegInit(false.B) // completion pending on the register write response
+    val cfCmdWord = Reg(UInt(64.W))
+    val cfResult  = RegInit(0.U(64.W))
+    val cfConvClean = WireDefault(0.U(64.W))
+    val cfConvDirty = WireDefault(0.U(64.W))
+    val cfSpills    = WireDefault(0.U(64.W))
+    val cfBusy      = WireDefault(false.B)
+    val cfCmd = RegField.w(64, RegWriteFn((ivalid, oready, data) => {
+      val iready = !cfCmdBusy && !cfCmdOut
+      when (ivalid && iready) { cfCmdBusy := true.B; cfCmdSent := false.B; cfCmdWord := data }
+      when (oready && cfCmdOut) { cfCmdOut := false.B }
+      (iready, cfCmdOut)
+    }), RegFieldDesc("CF_CMD", "CacheFlex command (blocking until complete)"))
+
+    val cfRegs = if (!cacheflex) Seq() else Seq(
+      CFP.CF_WAYMAP     -> Seq(RegField(cache.ways, cfWayMap, RegFieldDesc("CF_WAYMAP", "ways in SPM mode"))),
+      CFP.CF_OWNER      -> Seq(RegField(8, cfOwner, RegFieldDesc("CF_OWNER", "current SPM owner id"))),
+      CFP.CF_BACKING    -> Seq(RegField(64, cfBacking, RegFieldDesc("CF_BACKING", "preserve spill base"))),
+      CFP.CF_CMD        -> Seq(cfCmd),
+      CFP.CF_RESULT     -> Seq(RegField.r(64, cfResult, RegFieldDesc("CF_RESULT", "result of the last command"))),
+      CFP.CF_CONV_CLEAN -> Seq(RegField.r(64, cfConvClean, RegFieldDesc("CF_CONV_CLEAN", "clean conversions"))),
+      CFP.CF_CONV_DIRTY -> Seq(RegField.r(64, cfConvDirty, RegFieldDesc("CF_CONV_DIRTY", "dirty conversions"))),
+      CFP.CF_SPILLS     -> Seq(RegField.r(64, cfSpills, RegFieldDesc("CF_SPILLS", "preserve spills"))),
+      CFP.CF_BUSY       -> Seq(RegField.r(1, cfBusy, RegFieldDesc("CF_BUSY", "engine busy"))))
+
     val regmap = ctlnode.map { c =>
-      c.regmap(
+      c.regmap((Seq(
         0x000 -> RegFieldGroup("Config", Some("Information about the Cache Configuration"), Seq(banksR, waysR, lgSetsR, lgBlockBytesR)),
         0x200 -> (if (control.get.beatBytes >= 8) Seq(flush64) else Seq()),
         0x240 -> Seq(flush32)
-      )
+      ) ++ cfRegs): _*)
+    }
+    if (cacheflex) {
+      require(ctlnode.isDefined, "CacheFlex needs the L2 control port")
+      require(node.edges.in.size == 1, "CacheFlex supports a single L2 bank")
+      require(control.get.beatBytes >= 8, "CacheFlex control registers are 64-bit")
     }
 
     // Create the L2 Banks
@@ -183,7 +242,34 @@ class InclusiveCache(
       }
 
       val params = InclusiveCacheParameters(cache, micro, control.isDefined, edgeIn, edgeOut)
-      val scheduler = Module(new InclusiveCacheBankScheduler(params)).suggestName("inclusive_cache_bank_sched")
+      val cfEdges = spmNode.map(n => (n.in(0)._2, spmMasterNode.get.out(0)._2))
+      val scheduler = Module(new InclusiveCacheBankScheduler(params, cfEdges)).suggestName("inclusive_cache_bank_sched")
+
+      scheduler.cfio.foreach { cf =>
+        val (win, _) = spmNode.get.in(0)
+        val (mst, _) = spmMasterNode.get.out(0)
+        cf.cfg.wayMap  := cfWayMap
+        cf.cfg.owner   := cfOwner
+        cf.cfg.backing := cfBacking
+        cf.cmd.valid := cfCmdBusy && !cfCmdSent
+        cf.cmd.bits  := CacheFlexCmd.decode(params, cfCmdWord)
+        when (cf.cmd.fire) { cfCmdSent := true.B }
+        when (cf.resp.valid) { cfCmdBusy := false.B; cfCmdOut := true.B; cfResult := cf.resp.bits }
+        cf.win_a <> win.a
+        win.d <> cf.win_d
+        win.b.valid := false.B
+        win.c.ready := true.B
+        win.e.ready := true.B
+        mst.a <> cf.mst_a
+        cf.mst_d <> mst.d
+        mst.b.ready := true.B
+        mst.c.valid := false.B
+        mst.e.valid := false.B
+        cfConvClean := cf.convClean
+        cfConvDirty := cf.convDirty
+        cfSpills    := cf.spills
+        cfBusy      := cf.busy
+      }
 
       scheduler.io.in <> in
       out <> scheduler.io.out
@@ -199,6 +285,9 @@ class InclusiveCache(
 
       scheduler.io.req.valid := flushInValid && flushSelect
       scheduler.io.req.bits.address := flushInAddress
+      scheduler.io.req.bits.spm     := false.B
+      scheduler.io.req.bits.set     := 0.U
+      scheduler.io.req.bits.way     := 0.U
       scheduler.io.resp.ready := !flushOutValid
 
       // Fix-up the missing addresses. We do this here so that the Scheduler can be

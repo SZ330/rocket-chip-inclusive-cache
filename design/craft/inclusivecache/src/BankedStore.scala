@@ -69,6 +69,10 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
     val sourceD_rdat = new BankedStoreInnerDecoded(params)
     val sourceD_wadr = Flipped(Decoupled(new BankedStoreInnerAddress(params)))
     val sourceD_wdat = Flipped(new BankedStoreInnerPoison(params))
+    // CacheFlex direct SPM port (lowest priority; read data returns 2 cycles after the request fires)
+    val spm_adr  = Flipped(Decoupled(new BankedStoreInnerAddressRW(params)))
+    val spm_wdat = Flipped(new BankedStoreInnerPoison(params))
+    val spm_rdat = new BankedStoreInnerDecoded(params)
   })
 
   val innerBytes = params.inner.manager.beatBytes
@@ -150,9 +154,10 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   val sourceC_req  = req(io.sourceC_adr,  R, outerData)
   val sourceD_rreq = req(io.sourceD_radr, R, innerData)
   val sourceD_wreq = req(io.sourceD_wadr, W, io.sourceD_wdat.data)
+  val spm_req      = req(io.spm_adr, io.spm_adr.bits.write, io.spm_wdat.data)
 
-  // See the comments above for why this prioritization is used
-  val reqs = Seq(sinkC_req, sourceC_req, sinkD_req, sourceD_wreq, sourceD_rreq)
+  // See the comments above for why this prioritization is used (CacheFlex SPM port is lowest priority)
+  val reqs = Seq(sinkC_req, sourceC_req, sinkD_req, sourceD_wreq, sourceD_rreq, spm_req)
 
   // Connect priorities; note that even if a request does not go through due to failing
   // to obtain a needed subbank, it still blocks overlapping lower priority requests.
@@ -174,6 +179,7 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
 
   val regsel_sourceC = RegNext(RegNext(sourceC_req.bankEn))
   val regsel_sourceD = RegNext(RegNext(sourceD_rreq.bankEn))
+  val regsel_spm     = RegNext(RegNext(Mux(spm_req.wen, 0.U, spm_req.bankEn)))
 
   val decodeC = regout.zipWithIndex.map {
     case (r, i) => Mux(regsel_sourceC(i), r, 0.U)
@@ -187,6 +193,12 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   }.grouped(innerBytes/params.micro.writeBytes).toList.transpose.map(s => s.reduce(_|_))
 
   io.sourceD_rdat.data := Cat(decodeD.reverse)
+
+  val decodeS = regout.zipWithIndex.map {
+    case (r, i) => Mux(regsel_spm(i), r, 0.U)
+  }.grouped(innerBytes/params.micro.writeBytes).toList.transpose.map(s => s.reduce(_|_))
+
+  io.spm_rdat.data := Cat(decodeS.reverse)
 
   private def banks = cc_banks.map("\"" + _.pathName + "\"").mkString(",")
   def json: String = s"""{"widthBytes":${params.micro.writeBytes},"mem":[${banks}]}"""

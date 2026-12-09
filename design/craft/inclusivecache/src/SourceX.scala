@@ -24,6 +24,8 @@ import chisel3.util._
 class SourceXRequest(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
   val fail = Bool()
+  val spm   = Bool() // response to a CacheFlex forced-way eviction
+  val dirty = Bool() // the evicted line was dirty (written back to memory)
 }
 
 class SourceX(params: InclusiveCacheParameters) extends Module
