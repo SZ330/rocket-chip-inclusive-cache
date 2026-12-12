@@ -89,7 +89,8 @@ class WithInclusiveCache(
         outerBuf = bufOuterInterior),
       Some(InclusiveCacheControlParameters(
         address = InclusiveCacheParameters.L2ControlAddress,
-        beatBytes = cbus.beatBytes))))
+        beatBytes = cbus.beatBytes)),
+      p(CacheFlexKey)))
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =
@@ -103,7 +104,16 @@ class WithInclusiveCache(
     val l2_inner_buffer = bufInnerExterior()
     val l2_outer_buffer = bufOuterExterior()
     val cork = LazyModule(new TLCacheCork)
-    val lastLevelNode = cork.node
+    // CacheFlex: the L2's private bridge/spill client joins the outer path behind the cork
+    val lastLevelNode = l2.cfOuterNode match {
+      case Some(cfNode) =>
+        val cfXbar = LazyModule(new TLXbar)
+        cfXbar.suggestName("cacheflex_outer_xbar")
+        cfXbar.node := cork.node // single bank (WithCacheFlexL2)
+        cfXbar.node := cfNode
+        cfXbar.node
+      case None => cork.node
+    }
 
     l2_inner_buffer.suggestName("InclusiveCache_inner_TLBuffer")
     l2_outer_buffer.suggestName("InclusiveCache_outer_TLBuffer")
@@ -114,10 +124,10 @@ class WithInclusiveCache(
 
     /* PhysicalFilters need to be on the TL-C side of a CacheCork to prevent Acquire.NtoB -> Grant.toT */
     physicalFilter match {
-      case None => lastLevelNode :*= l2_outer_buffer.node
+      case None => cork.node :*= l2_outer_buffer.node
       case Some(fp) => {
         val physicalFilter = LazyModule(new PhysicalFilter(fp.copy(controlBeatBytes = cbus.beatBytes)))
-        lastLevelNode :*= physicalFilter.node :*= l2_outer_buffer.node
+        cork.node :*= physicalFilter.node :*= l2_outer_buffer.node
         physicalFilter.controlNode := cbus.coupleTo("physical_filter") {
           TLBuffer(1) := TLFragmenter(cbus) := _
         }
@@ -131,4 +141,17 @@ class WithInclusiveCache(
     ElaborationArtefacts.add("l2.json", l2.module.json)
     (filter.node, lastLevelNode, None)
   })
+})
+
+/** CacheFlex L2: a single 512 KiB, 8-way, 1024-set, 64 B-line InclusiveCache bank with way
+  * repurposing (SPM port, lazy conversion, deallocation sweep). The geometry is frozen by the
+  * CacheFlex interface registry (cacheflex.CacheFlexParams). */
+class WithCacheFlexL2 extends Config((site, here, up) => {
+  case CacheFlexKey => Some(CacheFlexConfig())
+  case BankedL2Key => up(BankedL2Key, site).copy(nBanks = 1)
+  case InclusiveCacheKey => {
+    val cfg = CacheFlexConfig()
+    require(site(CacheBlockBytes) == cfg.blockBytes, "CacheFlex: 64 B cache blocks required")
+    up(InclusiveCacheKey, site).copy(ways = cfg.l2Ways, sets = cfg.l2Sets)
+  }
 })

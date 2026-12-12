@@ -23,8 +23,9 @@ import chisel3.util._
 import freechips.rocketchip.diplomacy.AddressSet
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
+import freechips.rocketchip.tile.{CacheFlexConfig, CacheFlexL2Port}
 
-class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Module
+class InclusiveCacheBankScheduler(params: InclusiveCacheParameters, cf: Option[(CacheFlexConfig, TLEdgeOut)] = None) extends Module
 {
   val io = IO(new Bundle {
     val in = Flipped(TLBundle(params.inner.bundle))
@@ -35,6 +36,9 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // Control port
     val req = Flipped(Decoupled(new SinkXRequest(params)))
     val resp = Decoupled(new SourceXRequest(params))
+    // CacheFlex: SPM port from the core and private outer port for bridges / spills
+    val cfPort = cf.map { case (c, _) => Flipped(new CacheFlexL2Port(c)) }
+    val cfOut  = cf.map { case (_, e) => TLBundle(e.bundle) }
   })
 
   val sourceA = Module(new SourceA(params))
@@ -49,7 +53,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   io.out.e <> sourceE.io.e
   io.in.b <> sourceB.io.b
   io.in.d <> sourceD.io.d
-  io.resp <> sourceX.io.x
 
   val sinkA = Module(new SinkA(params))
   val sinkC = Module(new SinkC(params))
@@ -61,7 +64,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   sinkC.io.c <> io.in.c
   sinkE.io.e <> io.in.e
   sinkD.io.d <> io.out.d
-  sinkX.io.x <> io.req
 
   io.out.b.ready := true.B // disconnected
 
@@ -73,6 +75,59 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val bc_mshr = mshrs.init.last
   val c_mshr = mshrs.last
   val nestedwb = Wire(new NestedWriteback(params))
+
+  // CacheFlex engine (or tie-offs when CacheFlex is disabled)
+  val cfDirWrite = Wire(Decoupled(new DirectoryWrite(params)))
+  val cfXReq     = Wire(Decoupled(new FullRequest(params)))
+  val cfBsAdr    = Wire(Decoupled(new BankedStoreInnerAddressRW(params)))
+  val cfBsWdat   = Wire(new BankedStoreInnerPoison(params))
+  val cfBlockA   = WireInit(false.B)
+  val cfBusy     = WireInit(false.B)
+  val cfXOwn     = WireInit(false.B)
+  val extFlush   = RegInit(false.B) // an external (control register) flush is outstanding
+
+  // External flushes are only accepted while the engine is idle, so control responses are unambiguous
+  sinkX.io.x.valid := io.req.valid && !cfBusy
+  sinkX.io.x.bits  := io.req.bits
+  io.req.ready     := sinkX.io.x.ready && !cfBusy
+  io.resp.valid    := sourceX.io.x.valid && !cfXOwn
+  io.resp.bits     := sourceX.io.x.bits
+  sourceX.io.x.ready := cfXOwn || io.resp.ready
+  when (io.req.fire)  { extFlush := true.B }
+  when (io.resp.fire) { extFlush := false.B }
+
+  cf match {
+    case Some((cfg, edge)) =>
+      val engine = Module(new CacheFlexEngine(params, cfg, edge))
+      engine.io.port <> io.cfPort.get
+      io.cfOut.get <> engine.io.out
+      engine.io.idle     := !mshrs.map(_.io.status.valid).reduce(_||_)
+      engine.io.extFlush := extFlush
+      directory.io.wayMap := engine.io.wayMap
+      directory.io.cfRead <> engine.io.dirRead
+      engine.io.dirResult := directory.io.cfResult
+      cfDirWrite <> engine.io.dirWrite
+      cfXReq <> engine.io.xReq
+      cfBsAdr <> engine.io.bsAdr
+      cfBsWdat := engine.io.bsWdat
+      engine.io.bsRdat := bankedStore.io.cf_rdat
+      engine.io.xResp.valid := sourceX.io.x.valid && cfXOwn
+      engine.io.xResp.bits  := sourceX.io.x.bits
+      cfBlockA := engine.io.blockA
+      cfBusy   := engine.io.busy
+      cfXOwn   := engine.io.xOwn
+    case None =>
+      directory.io.wayMap := 0.U
+      directory.io.cfRead.valid := false.B
+      directory.io.cfRead.bits  := 0.U
+      cfDirWrite.valid := false.B
+      cfDirWrite.bits  := DontCare
+      cfXReq.valid := false.B
+      cfXReq.bits  := DontCare
+      cfBsAdr.valid := false.B
+      cfBsAdr.bits  := DontCare
+      cfBsWdat      := DontCare
+  }
 
   // Deliver messages from Sinks to MSHRs
   mshrs.zipWithIndex.foreach { case (m, i) =>
@@ -111,7 +166,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
       (sourceD.io.req.ready || !m.io.schedule.bits.d.valid) &&
       (sourceE.io.req.ready || !m.io.schedule.bits.e.valid) &&
       (sourceX.io.req.ready || !m.io.schedule.bits.x.valid) &&
-      (directory.io.write.ready || !m.io.schedule.bits.dir.valid)
+      ((directory.io.write.ready && !cfDirWrite.valid) || !m.io.schedule.bits.dir.valid)
   }.reverse)
 
   // Round-robin arbitration of MSHRs
@@ -146,8 +201,9 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   sourceE.io.req.bits.viewAsSupertype(chiselTypeOf(schedule.e.bits)) := schedule.e.bits
   sourceX.io.req.bits.viewAsSupertype(chiselTypeOf(schedule.x.bits)) := schedule.x.bits
 
-  directory.io.write.valid := schedule.dir.valid
-  directory.io.write.bits.viewAsSupertype(chiselTypeOf(schedule.dir.bits)) := schedule.dir.bits
+  directory.io.write.valid := schedule.dir.valid || cfDirWrite.valid
+  directory.io.write.bits.viewAsSupertype(chiselTypeOf(schedule.dir.bits)) := Mux(cfDirWrite.valid, cfDirWrite.bits, schedule.dir.bits)
+  cfDirWrite.ready := directory.io.write.ready
 
   // Forward meta-data changes from nested transaction completion
   val select_c  = mshr_selectOH(params.mshrs-1)
@@ -160,13 +216,18 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   nestedwb.c_set_dirty := select_c  &&  c_mshr.io.schedule.bits.dir.valid && c_mshr.io.schedule.bits.dir.bits.data.dirty
 
   // Pick highest priority request
+  // (CacheFlex: the engine's flushes share the control slot; it may hold off inner A requests)
+  val xReqValid = sinkX.io.req.valid || cfXReq.valid
+  val xReqBits  = Mux(cfXReq.valid, cfXReq.bits, sinkX.io.req.bits)
+  val aReqValid = sinkA.io.req.valid && !cfBlockA
   val request = Wire(Decoupled(new FullRequest(params)))
-  request.valid := directory.io.ready && (sinkA.io.req.valid || sinkX.io.req.valid || sinkC.io.req.valid)
+  request.valid := directory.io.ready && (aReqValid || xReqValid || sinkC.io.req.valid)
   request.bits := Mux(sinkC.io.req.valid, sinkC.io.req.bits,
-                  Mux(sinkX.io.req.valid, sinkX.io.req.bits, sinkA.io.req.bits))
+                  Mux(xReqValid, xReqBits, sinkA.io.req.bits))
   sinkC.io.req.ready := directory.io.ready && request.ready
-  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid
-  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !sinkX.io.req.valid
+  cfXReq.ready       := directory.io.ready && request.ready && !sinkC.io.req.valid
+  sinkX.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !cfXReq.valid
+  sinkA.io.req.ready := directory.io.ready && request.ready && !sinkC.io.req.valid && !xReqValid && !cfBlockA
 
   // If no MSHR has been assigned to this set, we need to allocate one
   val setMatches = Cat(mshrs.map { m => m.io.status.valid && m.io.status.bits.set === request.bits.set }.reverse)
@@ -334,6 +395,8 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   bankedStore.io.sourceD_radr <> sourceD.io.bs_radr
   bankedStore.io.sourceD_wadr <> sourceD.io.bs_wadr
   bankedStore.io.sourceD_wdat := sourceD.io.bs_wdat
+  bankedStore.io.cf_adr <> cfBsAdr
+  bankedStore.io.cf_wdat := cfBsWdat
   sourceC.io.bs_dat := bankedStore.io.sourceC_dat
   sourceD.io.bs_rdat := bankedStore.io.sourceD_rdat
 

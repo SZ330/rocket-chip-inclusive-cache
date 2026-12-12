@@ -213,6 +213,9 @@ class MSHR(params: InclusiveCacheParameters) extends Module
 
   // Resulting meta-data
   val final_meta_writeback = WireInit(meta)
+  // CacheFlex: an MSHR only ever writes normal (non-SPM) lines
+  final_meta_writeback.spm   := false.B
+  final_meta_writeback.owner := 0.U
 
   val req_clientBit = params.clientBit(request.source)
   val req_needT = needT(request.opcode, request.param)
@@ -270,6 +273,8 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   invalid.state   := INVALID
   invalid.clients := 0.U
   invalid.tag     := 0.U
+  invalid.spm     := false.B
+  invalid.owner   := 0.U
 
   // Just because a client says BtoT, by the time we process the request he may be N.
   // Therefore, we must consult our own meta-data state to confirm he owns the line still.
@@ -305,6 +310,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   io.schedule.bits.d.bits.bad     := bad_grant
   io.schedule.bits.e.bits.sink    := sink
   io.schedule.bits.x.bits.fail    := false.B
+  io.schedule.bits.x.bits.dirty   := meta.hit && meta.dirty
   io.schedule.bits.dir.bits.set   := request.set
   io.schedule.bits.dir.bits.way   := meta.way
   io.schedule.bits.dir.bits.data  := Mux(!s_release, invalid, WireInit(new DirectoryEntry(params), init = final_meta_writeback))

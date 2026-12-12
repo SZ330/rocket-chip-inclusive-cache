@@ -69,6 +69,10 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
     val sourceD_rdat = new BankedStoreInnerDecoded(params)
     val sourceD_wadr = Flipped(Decoupled(new BankedStoreInnerAddress(params)))
     val sourceD_wdat = Flipped(new BankedStoreInnerPoison(params))
+    // CacheFlex direct SPM port (lowest priority; read data valid 2 cycles after the request fires)
+    val cf_adr  = Flipped(Decoupled(new BankedStoreInnerAddressRW(params)))
+    val cf_wdat = Flipped(new BankedStoreInnerPoison(params))
+    val cf_rdat = new BankedStoreInnerDecoded(params)
   })
 
   val innerBytes = params.inner.manager.beatBytes
@@ -150,9 +154,10 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   val sourceC_req  = req(io.sourceC_adr,  R, outerData)
   val sourceD_rreq = req(io.sourceD_radr, R, innerData)
   val sourceD_wreq = req(io.sourceD_wadr, W, io.sourceD_wdat.data)
+  val cf_req       = req(io.cf_adr, io.cf_adr.bits.write, io.cf_wdat.data)
 
   // See the comments above for why this prioritization is used
-  val reqs = Seq(sinkC_req, sourceC_req, sinkD_req, sourceD_wreq, sourceD_rreq)
+  val reqs = Seq(sinkC_req, sourceC_req, sinkD_req, sourceD_wreq, sourceD_rreq, cf_req)
 
   // Connect priorities; note that even if a request does not go through due to failing
   // to obtain a needed subbank, it still blocks overlapping lower priority requests.
@@ -187,6 +192,12 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   }.grouped(innerBytes/params.micro.writeBytes).toList.transpose.map(s => s.reduce(_|_))
 
   io.sourceD_rdat.data := Cat(decodeD.reverse)
+
+  val regsel_cf = RegNext(RegNext(Mux(cf_req.wen, 0.U, cf_req.bankEn)))
+  val decodeCF = regout.zipWithIndex.map {
+    case (r, i) => Mux(regsel_cf(i), r, 0.U)
+  }.grouped(innerBytes/params.micro.writeBytes).toList.transpose.map(s => s.reduce(_|_))
+  io.cf_rdat.data := Cat(decodeCF.reverse)
 
   private def banks = cc_banks.map("\"" + _.pathName + "\"").mkString(",")
   def json: String = s"""{"widthBytes":${params.micro.writeBytes},"mem":[${banks}]}"""

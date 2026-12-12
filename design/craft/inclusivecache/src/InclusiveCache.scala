@@ -26,11 +26,13 @@ import freechips.rocketchip.diplomacy._
 
 import freechips.rocketchip.regmapper._
 import freechips.rocketchip.tilelink._
+import freechips.rocketchip.tile.{CacheFlexConfig, CacheFlexL2Port, CacheFlexWiring}
 
 class InclusiveCache(
   val cache: CacheParameters,
   val micro: InclusiveCacheMicroParameters,
-  control: Option[InclusiveCacheControlParameters] = None
+  control: Option[InclusiveCacheControlParameters] = None,
+  val cacheflex: Option[CacheFlexConfig] = None
   )(implicit p: Parameters)
     extends LazyModule
 {
@@ -103,6 +105,18 @@ class InclusiveCache(
     device      = device,
     concurrency = 1, // Only one flush at a time (else need to track who answers)
     beatBytes   = c.beatBytes)}
+
+  // CacheFlex: SPM port from the tile (bound in the subsystem through CacheFlexWiring) and a
+  // private TL-UL client for coherent bridges and deallocation spills
+  val cfSink = cacheflex.map { c =>
+    val sink = BundleBridgeSink[CacheFlexL2Port]()
+    CacheFlexWiring.registerL2(sink)
+    sink
+  }
+  val cfOuterNode = cacheflex.map { _ => TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
+    name     = "cacheflex_l2_bridge",
+    sourceId = IdRange(0, 1))))))
+  }
 
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
@@ -183,7 +197,15 @@ class InclusiveCache(
       }
 
       val params = InclusiveCacheParameters(cache, micro, control.isDefined, edgeIn, edgeOut)
-      val scheduler = Module(new InclusiveCacheBankScheduler(params)).suggestName("inclusive_cache_bank_sched")
+      val cf = cacheflex.map { c =>
+        require(node.in.size == 1, "CacheFlex requires a single L2 bank")
+        (c, cfOuterNode.get.out.head._2)
+      }
+      val scheduler = Module(new InclusiveCacheBankScheduler(params, cf)).suggestName("inclusive_cache_bank_sched")
+      cacheflex.foreach { _ =>
+        scheduler.io.cfPort.get <> cfSink.get.bundle
+        cfOuterNode.get.out.head._1 <> scheduler.io.cfOut.get
+      }
 
       scheduler.io.in <> in
       out <> scheduler.io.out

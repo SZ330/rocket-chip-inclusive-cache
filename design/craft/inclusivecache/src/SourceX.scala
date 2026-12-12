@@ -24,6 +24,8 @@ import chisel3.util._
 class SourceXRequest(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
   val fail = Bool()
+  // CacheFlex: the flushed line was dirty in the L2 or in an inner cache (written back)
+  val dirty = Bool()
 }
 
 class SourceX(params: InclusiveCacheParameters) extends Module

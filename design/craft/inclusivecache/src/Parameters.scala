@@ -184,6 +184,8 @@ case class InclusiveCacheParameters(
   val offsetBits = log2Ceil(cache.blockBytes)
   val tagBits    = addressBits - setBits - offsetBits
   val putBits    = log2Ceil(max(putLists, relLists))
+  // CacheFlex per-line owner id (spm_ctl.OWNER_ID width, from the interface registry)
+  val cfOwnerBits = cacheflex.CacheFlexParams.SPM_CTL_OWNER_ID_WIDTH
 
   require (tagBits > 0)
   require (offsetBits > 0)
