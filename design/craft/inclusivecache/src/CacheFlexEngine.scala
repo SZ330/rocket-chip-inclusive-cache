@@ -10,7 +10,9 @@
  *    L2 (writing back dirty data) and then read (Get) / written (PutFull) on a private outer port,
  *    so it is never allocated in the L2 normal ways.
  *  - SWEEP: spm_deallocate; one raw directory read per set, spilling (preserve, own slots) and
- *    clearing every X entry of the returned ways.
+ *    clearing every X entry of the returned ways. A preserve sweep first makes a read-only pass
+ *    over the directory: if the spill target of any slot that would be spilled is not writable main
+ *    memory (PMA), it answers backingInvalid without changing anything.
  *
  * Commands are serialized (one at a time); while a slot command runs, new inner A requests are
  * held off and the engine waits for all MSHRs to go idle before it touches the directory, so a
@@ -62,6 +64,8 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
 
   def inL2(addr: UInt): Bool =
     params.inner.manager.managers.flatMap(_.address).map(_.contains(addr)).reduce(_||_)
+  // rank of way w in the WAY_MAP before the dealloc (logical_off = rank * way_bytes + set * 64)
+  def spillOff(w: UInt): UInt = PopCount(req.oldMap & (UIntToOH(w, ways) - 1.U))
 
   // ---------------------------------------------------------------------------------------------
   // State
@@ -85,6 +89,8 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
   val needWrite = Reg(Bool())
   val needPut   = Reg(Bool())
   val sweep     = Reg(Bool())
+  val check     = Reg(Bool())  // preserve sweep, read-only spill-target pass
+  val badBack   = Reg(Bool())
   val dirtySnap = Reg(Bool())
   val flushTag  = Reg(UInt(params.tagBits.W))
   val flushSet  = Reg(UInt(params.setBits.W))
@@ -116,6 +122,8 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
     curSet := io.port.req.bits.set
     tgt    := io.port.req.bits.addr
     sweep  := io.port.req.bits.cmd === Cmd.SWEEP
+    check  := io.port.req.bits.cmd === Cmd.SWEEP && io.port.req.bits.preserve
+    badBack := false.B
     idleCnt := 0.U
     when (io.port.req.bits.cmd === Cmd.SWEEP) {
       curSet := 0.U
@@ -145,7 +153,25 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
 
   when (state === s_dwait && io.dirResult.valid) {
     entries := io.dirResult.bits
-    when (sweep) {
+    when (sweep && check) {
+      // spill targets of this set's slots that would be spilled (live X of the current owner)
+      val bad = (0 until ways).map { w =>
+        val e = io.dirResult.bits(w)
+        val target = req.addr +& (spillOff(w.U(params.wayBits.W)) << wayShift) + (curSet << log2Ceil(lineBytes))
+        req.ways(w) && e.spm && e.owner === req.owner && !inL2(target)
+      }.reduce(_||_)
+      when (bad) {
+        badBack := true.B
+        state   := s_resp
+      } .elsewhen (curSet === (params.cache.sets-1).U) {
+        check  := false.B
+        curSet := 0.U
+        state  := s_dread
+      } .otherwise {
+        curSet := curSet + 1.U
+        state  := s_dread
+      }
+    } .elsewhen (sweep) {
       pending := req.ways & Cat(io.dirResult.bits.map(_.spm).reverse)
       state   := s_swslot
     } .otherwise {
@@ -340,8 +366,7 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
       val w = PriorityEncoder(pending)
       val e = entries(w)
       val spill = req.preserve && e.owner === req.owner
-      val rank = PopCount(req.oldMap & (UIntToOH(w, ways) - 1.U))
-      val target = req.addr + (rank << wayShift) + (curSet << log2Ceil(lineBytes))
+      val target = req.addr + (spillOff(w) << wayShift) + (curSet << log2Ceil(lineBytes))
       curWay    := w
       pending   := pending & ~UIntToOH(w, ways)
       tgt       := target
@@ -365,5 +390,6 @@ class CacheFlexEngine(params: InclusiveCacheParameters, cfg: CacheFlexConfig, ed
   io.port.resp.bits.conv   := conv
   io.port.resp.bits.spills := spills
   io.port.resp.bits.error  := error
+  io.port.resp.bits.backingInvalid := badBack
   when (state === s_resp) { state := s_idle }
 }
