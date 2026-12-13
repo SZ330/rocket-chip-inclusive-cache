@@ -53,13 +53,17 @@ class DirectoryResult(params: InclusiveCacheParameters) extends DirectoryEntry(p
   val way = UInt(params.wayBits.W)
 }
 
-class Directory(params: InclusiveCacheParameters) extends Module
+class Directory(params: InclusiveCacheParameters, cacheflex: Boolean = false) extends Module
 {
   val io = IO(new Bundle {
     val write  = Flipped(Decoupled(new DirectoryWrite(params)))
     val read   = Flipped(Valid(new DirectoryRead(params))) // sees same-cycle write
     val result = Valid(new DirectoryResult(params))
     val ready  = Bool() // reset complete; can enable access
+    // CacheFlex
+    val spmWays   = Input(UInt(params.cache.ways.W))            // ways in SPM mode: never chosen as victims
+    val cfRead    = Flipped(Decoupled(UInt(params.setBits.W)))   // raw read of all ways of a set
+    val cfResult  = Valid(Vec(params.cache.ways, new DirectoryEntry(params)))
   })
 
   val codeBits = new DirectoryEntry(params).getWidth
@@ -92,8 +96,11 @@ class Directory(params: InclusiveCacheParameters) extends Module
 
   require (codeBits <= 256)
 
-  write.ready := !io.read.valid
-  when (!ren && wen) {
+  // CacheFlex raw reads use the SRAM port only when the scheduler does not and no write is pending
+  io.cfRead.ready := wipeDone && !io.read.valid && !write.valid
+  val cfRen = io.cfRead.fire
+  write.ready := !io.read.valid && !cfRen
+  when (!ren && !cfRen && wen) {
     cc_dir.write(
       Mux(wipeDone, write.bits.set, wipeSet),
       VecInit.fill(params.cache.ways) { Mux(wipeDone, write.bits.data.asUInt, 0.U) },
@@ -107,7 +114,13 @@ class Directory(params: InclusiveCacheParameters) extends Module
 
   val bypass_valid = params.dirReg(write.valid)
   val bypass = params.dirReg(write.bits, ren1 && write.valid)
-  val regout = params.dirReg(cc_dir.read(io.read.bits.set, ren), ren1)
+  val rdSet = Mux(ren, io.read.bits.set, io.cfRead.bits)
+  val rawRead = cc_dir.read(rdSet, ren || cfRen)
+  val regout = params.dirReg(rawRead, ren1)
+  val cfRen1 = RegNext(cfRen, false.B)
+  val cfRen2 = if (params.micro.dirReg) RegNext(cfRen1, false.B) else cfRen1
+  io.cfResult.valid := cfRen2
+  io.cfResult.bits := VecInit(params.dirReg(rawRead, cfRen1).map(_.asTypeOf(new DirectoryEntry(params))))
   val tag = params.dirReg(RegEnable(io.read.bits.tag, ren), ren1)
   val set = params.dirReg(RegEnable(io.read.bits.set, ren), ren1)
 
@@ -116,11 +129,25 @@ class Directory(params: InclusiveCacheParameters) extends Module
   val victimSums = Seq.tabulate(params.cache.ways) { i => ((1 << InclusiveCacheParameters.lfsrBits)*i / params.cache.ways).U }
   val victimLTE  = Cat(victimSums.map { _ <= victimLFSR }.reverse)
   val victimSimp = Cat(0.U(1.W), victimLTE(params.cache.ways-1, 1), 1.U(1.W))
-  val victimWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
-  val victimWay = OHToUInt(victimWayOH)
+  val lfsrWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
+  val lfsrWay = OHToUInt(lfsrWayOH)
+  // CacheFlex: victims are restricted to non-SPM ways; prefer the lowest-index INVALID non-SPM way,
+  // otherwise rotate the LFSR choice to the next non-SPM way.
+  val spmMask   = io.spmWays
+  val allowed   = ~spmMask & ((1 << params.cache.ways) - 1).U
+  // a pending (bypassed) write that makes a way valid is not an invalid way any more
+  val pendingValidOH = Mux(bypass_valid && bypass.set === set && bypass.data.state =/= INVALID,
+                           UIntToOH(bypass.way, params.cache.ways), 0.U)
+  val invalidOH = Cat(regout.map(d => d.asTypeOf(new DirectoryEntry(params)).state === INVALID).reverse) & allowed & ~pendingValidOH
+  val rot       = (Cat(allowed, allowed) >> lfsrWay)(params.cache.ways-1, 0)
+  val rotPick   = (lfsrWay +& PriorityEncoder(rot))(log2Ceil(params.cache.ways)-1, 0)
+  // baseline (non-CacheFlex) L2s keep the original LFSR victim choice
+  val victimWay = if (cacheflex) Mux(invalidOH.orR, PriorityEncoder(invalidOH), rotPick) else lfsrWay
+  val victimWayOH = UIntToOH(victimWay, params.cache.ways)
   assert (!ren2 || victimLTE(0) === 1.U)
   assert (!ren2 || ((victimSimp >> 1) & ~victimSimp) === 0.U) // monotone
   assert (!ren2 || PopCount(victimWayOH) === 1.U)
+  assert (!ren2 || allowed =/= 0.U, "CacheFlex: no normal-cache way left")
 
   val setQuash = bypass_valid && bypass.set === set
   val tagMatch = bypass.data.tag === tag
@@ -133,9 +160,12 @@ class Directory(params: InclusiveCacheParameters) extends Module
   val hit = hits.orR
 
   io.result.valid := ren2
-  io.result.bits.viewAsSupertype(chiselTypeOf(bypass.data)) := Mux(hit, Mux1H(hits, ways), Mux(setQuash && (tagMatch || wayMatch), bypass.data, Mux1H(victimWayOH, ways)))
-  io.result.bits.hit := hit || (setQuash && tagMatch && bypass.data.state =/= INVALID)
-  io.result.bits.way := Mux(hit, OHToUInt(hits), Mux(setQuash && tagMatch, bypass.way, victimWay))
+  // CacheFlex: a pending write that INVALIDATES a line in an SPM way (conversion flush) must not be offered as the
+  // "same tag" way for a miss -> fall back to the (SPM-excluding) victim.
+  val bypassTag = setQuash && tagMatch && (!(spmMask >> bypass.way)(0) || bypass.data.state =/= INVALID)
+  io.result.bits.viewAsSupertype(chiselTypeOf(bypass.data)) := Mux(hit, Mux1H(hits, ways), Mux(bypassTag || (setQuash && wayMatch), bypass.data, Mux1H(victimWayOH, ways)))
+  io.result.bits.hit := hit || (bypassTag && bypass.data.state =/= INVALID)
+  io.result.bits.way := Mux(hit, OHToUInt(hits), Mux(bypassTag, bypass.way, victimWay))
 
   params.ccover(ren2 && setQuash && tagMatch, "DIRECTORY_HIT_BYPASS", "Bypassing write to a directory hit")
   params.ccover(ren2 && setQuash && !tagMatch && wayMatch, "DIRECTORY_EVICT_BYPASS", "Bypassing a write to a directory eviction")

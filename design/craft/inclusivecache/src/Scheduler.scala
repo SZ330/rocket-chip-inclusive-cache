@@ -24,7 +24,7 @@ import freechips.rocketchip.diplomacy.AddressSet
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
 
-class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Module
+class InclusiveCacheBankScheduler(params: InclusiveCacheParameters, cacheflex: Boolean = false) extends Module
 {
   val io = IO(new Bundle {
     val in = Flipped(TLBundle(params.inner.bundle))
@@ -35,6 +35,12 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // Control port
     val req = Flipped(Decoupled(new SinkXRequest(params)))
     val resp = Decoupled(new SourceXRequest(params))
+    // CacheFlex engine port
+    val cfReq  = Flipped(Decoupled(new CFReq))
+    val cfResp = Valid(new CFResp)
+    val cfWayMap    = Output(UInt(params.cache.ways.W))
+    val cfConvClean = Output(UInt(64.W))
+    val cfConvDirty = Output(UInt(64.W))
   })
 
   val sourceA = Module(new SourceA(params))
@@ -49,7 +55,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   io.out.e <> sourceE.io.e
   io.in.b <> sourceB.io.b
   io.in.d <> sourceD.io.d
-  io.resp <> sourceX.io.x
+  // io.resp / sinkX are shared with the CacheFlex engine (see below)
 
   val sinkA = Module(new SinkA(params))
   val sinkC = Module(new SinkC(params))
@@ -61,12 +67,62 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   sinkC.io.c <> io.in.c
   sinkE.io.e <> io.in.e
   sinkD.io.d <> io.out.d
-  sinkX.io.x <> io.req
 
   io.out.b.ready := true.B // disconnected
 
-  val directory = Module(new Directory(params))
+  val directory = Module(new Directory(params, cacheflex))
   val bankedStore = Module(new BankedStore(params))
+  // ---- CacheFlex engine (only instantiated for CacheFlex L2s; baseline L2s are unchanged) ----
+  val cfeOpt = if (cacheflex) Some(Module(new CacheFlexEngine(params))) else None
+  val cfWayMap = cfeOpt.map(_.io.wayMap).getOrElse(0.U(params.cache.ways.W))
+  directory.io.spmWays := cfWayMap
+  cfeOpt match {
+    case Some(cfe) =>
+      cfe.io.req <> io.cfReq
+      io.cfResp := cfe.io.resp
+      io.cfWayMap := cfe.io.wayMap
+      io.cfConvClean := cfe.io.convClean
+      io.cfConvDirty := cfe.io.convDirty
+      directory.io.cfRead <> cfe.io.dirRead
+      cfe.io.dirResult := directory.io.cfResult
+      bankedStore.io.cf_adr <> cfe.io.bsAdr
+      bankedStore.io.cf_wdat := cfe.io.bsWdat
+      cfe.io.bsRdat := bankedStore.io.cf_rdat
+      cfe.io.outC.valid := io.out.c.fire
+      cfe.io.outC.bits.opcode := io.out.c.bits.opcode
+      cfe.io.outC.bits.address := io.out.c.bits.address
+      // flush path: the engine's lazy-conversion flushes and the control-port flushes share SinkX/SourceX;
+      // only one outstanding flush at a time, the response is routed back to whoever issued it.
+      val cfFlushPending = RegInit(false.B)
+      val ctlFlushPending = RegInit(false.B)
+      val cfFlushSel = cfe.io.flushReq.valid && !ctlFlushPending && !cfFlushPending
+      sinkX.io.x.valid := Mux(cfFlushSel, true.B, io.req.valid && !cfFlushPending && !ctlFlushPending)
+      sinkX.io.x.bits := Mux(cfFlushSel, cfe.io.flushReq.bits, io.req.bits)
+      cfe.io.flushReq.ready := cfFlushSel && sinkX.io.x.ready
+      io.req.ready := !cfFlushSel && !cfFlushPending && !ctlFlushPending && sinkX.io.x.ready
+      when (cfe.io.flushReq.fire) { cfFlushPending := true.B }
+      when (io.req.fire) { ctlFlushPending := true.B }
+      io.resp.valid := sourceX.io.x.valid && !cfFlushPending
+      io.resp.bits := sourceX.io.x.bits
+      cfe.io.flushResp.valid := sourceX.io.x.valid && cfFlushPending
+      cfe.io.flushResp.bits := sourceX.io.x.bits
+      sourceX.io.x.ready := Mux(cfFlushPending, cfe.io.flushResp.ready, io.resp.ready)
+      when (sourceX.io.x.fire) { cfFlushPending := false.B; ctlFlushPending := false.B }
+    case None =>
+      io.cfReq.ready := false.B
+      io.cfResp.valid := false.B
+      io.cfResp.bits := DontCare
+      io.cfWayMap := 0.U
+      io.cfConvClean := 0.U
+      io.cfConvDirty := 0.U
+      directory.io.cfRead.valid := false.B
+      directory.io.cfRead.bits := 0.U
+      bankedStore.io.cf_adr.valid := false.B
+      bankedStore.io.cf_adr.bits := DontCare
+      bankedStore.io.cf_wdat := DontCare
+      sinkX.io.x <> io.req
+      io.resp <> sourceX.io.x
+  }
   val requests = Module(new ListBuffer(ListBufferParameters(new QueuedRequest(params), 3*params.mshrs, params.secondary, false)))
   val mshrs = Seq.fill(params.mshrs) { Module(new MSHR(params)) }
   val abc_mshrs = mshrs.init.init
@@ -123,6 +179,10 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val schedule = Mux1H(mshr_selectOH, mshrs.map(_.io.schedule.bits))
   val scheduleTag = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.tag))
   val scheduleSet = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.set))
+  // CacheFlex: an MSHR whose way is (now) an SPM way must not reuse its cached meta on reload ("repeat"): after a
+  // conversion flush that meta is (INVALID, spm way) and a same-tag refill would land in the SPM way. Force a fresh
+  // directory lookup instead (victims there exclude SPM ways).
+  val scheduleSpmWay = (cfWayMap >> Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.way)))(0)
 
   // When an MSHR wins the schedule, it has lowest priority next time
   when (mshr_request.orR) { robin_filter := ~rightOR(mshr_selectOH) }
@@ -232,7 +292,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     val will_reload = m.io.schedule.bits.reload && (may_pop || bypass)
     m.io.allocate.bits.viewAsSupertype(chiselTypeOf(requests.io.data)) := Mux(bypass, WireInit(new QueuedRequest(params), init = request.bits), requests.io.data)
     m.io.allocate.bits.set := m.io.status.bits.set
-    m.io.allocate.bits.repeat := m.io.allocate.bits.tag === m.io.status.bits.tag
+    m.io.allocate.bits.repeat := m.io.allocate.bits.tag === m.io.status.bits.tag && !(cfWayMap >> m.io.status.bits.way)(0)
     m.io.allocate.valid := sel && will_reload
   }
 
@@ -243,13 +303,14 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   requests.io.pop.bits  := pop_index
 
   // Reload from the Directory if the next MSHR operation changes tags
-  val lb_tag_mismatch = scheduleTag =/= requests.io.data.tag
+  val lb_tag_mismatch = scheduleTag =/= requests.io.data.tag || scheduleSpmWay
   val mshr_uses_directory_assuming_no_bypass = schedule.reload && may_pop && lb_tag_mismatch
   val mshr_uses_directory_for_lb = will_pop && lb_tag_mismatch
-  val mshr_uses_directory = will_reload && scheduleTag =/= Mux(bypass, request.bits.tag, requests.io.data.tag)
+  val mshr_uses_directory = will_reload && (scheduleTag =/= Mux(bypass, request.bits.tag, requests.io.data.tag) || scheduleSpmWay)
 
   // Is there an MSHR free for this request?
   val mshr_validOH = Cat(mshrs.map(_.io.status.valid).reverse)
+  cfeOpt.foreach(_.io.mshrBusy := mshr_validOH)
   val mshr_free = (~mshr_validOH & prioFilter).orR
 
   // Fanout the request to the appropriate handler (if any)

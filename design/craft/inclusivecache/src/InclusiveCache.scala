@@ -30,7 +30,8 @@ import freechips.rocketchip.tilelink._
 class InclusiveCache(
   val cache: CacheParameters,
   val micro: InclusiveCacheMicroParameters,
-  control: Option[InclusiveCacheControlParameters] = None
+  control: Option[InclusiveCacheControlParameters] = None,
+  cacheflex: Option[CacheFlexL2Params] = None
   )(implicit p: Parameters)
     extends LazyModule
 {
@@ -103,6 +104,21 @@ class InclusiveCache(
     device      = device,
     concurrency = 1, // Only one flush at a time (else need to track who answers)
     beatBytes   = c.beatBytes)}
+
+  // CacheFlex: uncached SPM aperture served directly from the L2 data ways (vector spm_ld / spm_st)
+  val cfnode = cacheflex.map { cf => TLManagerNode(Seq(TLSlavePortParameters.v1(
+    managers = Seq(TLSlaveParameters.v1(
+      address            = Seq(AddressSet(cf.apertureBase, cf.apertureSize - 1)),
+      resources          = new SimpleDevice("cacheflex-spm", Seq("cacheflex,spm0")).reg("mem"),
+      regionType         = RegionType.UNCACHED,
+      executable         = false,
+      supportsGet        = TransferSizes(1, 8),
+      supportsPutFull    = TransferSizes(1, 8),
+      supportsPutPartial = TransferSizes(1, 8),
+      fifoId             = Some(0))),
+    beatBytes  = 8,
+    minLatency = 1)))
+  }
 
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
@@ -183,7 +199,7 @@ class InclusiveCache(
       }
 
       val params = InclusiveCacheParameters(cache, micro, control.isDefined, edgeIn, edgeOut)
-      val scheduler = Module(new InclusiveCacheBankScheduler(params)).suggestName("inclusive_cache_bank_sched")
+      val scheduler = Module(new InclusiveCacheBankScheduler(params, cacheflex.isDefined)).suggestName("inclusive_cache_bank_sched")
 
       scheduler.io.in <> in
       out <> scheduler.io.out
@@ -209,6 +225,75 @@ class InclusiveCache(
       out.c.bits.address := params.restoreAddress(scheduler.io.out.c.bits.address)
 
       scheduler
+    }
+
+    // ---------------------------------------------------------------- CacheFlex
+    cacheflex.foreach { cf =>
+      require(mods.size == 1, "CacheFlex supports a single L2 bank")
+      require(cache.sets == 1024 && cache.ways == 8 && cache.blockBytes == 64,
+        "CacheFlex engine is built for the 512 KiB / 8-way / 1024-set / 64 B L2 (slot/rank fields are fixed-width)")
+      require(cf.apertureSize >= BigInt(cache.ways - 1) * cache.sets * cache.blockBytes && cf.apertureSize <= (BigInt(1) << 19))
+      val sched = mods.head
+      val (tl, tlEdge) = cfnode.get.in.head
+      val arb = Module(new Arbiter(new CFReq, 2))
+      // (0) TL aperture: single outstanding 8 B access
+      val tlBusy  = RegInit(false.B)
+      val tlA     = Reg(chiselTypeOf(tl.a.bits))
+      val off     = tl.a.bits.address - cf.apertureBase.U
+      arb.io.in(0).valid      := tl.a.valid && !tlBusy
+      arb.io.in(0).bits.cmd   := Mux(tl.a.bits.opcode === TLMessages.Get, CFCmd.RD, CFCmd.WR)
+      arb.io.in(0).bits.src   := 0.U
+      arb.io.in(0).bits.slot  := off(18, 6)
+      arb.io.in(0).bits.wdata := tl.a.bits.data << (off(5, 3) * 64.U)
+      arb.io.in(0).bits.wmask := tl.a.bits.mask << (off(5, 3) * 8.U)
+      arb.io.in(0).bits.arg   := 0.U
+      tl.a.ready := arb.io.in(0).ready && !tlBusy
+      when (tl.a.fire) { tlBusy := true.B; tlA := tl.a.bits }
+      val tlResp   = RegInit(false.B)
+      val tlRData  = Reg(UInt(64.W))
+      val tlDenied = Reg(Bool())
+      when (sched.io.cfResp.valid && sched.io.cfResp.bits.src === 0.U) {
+        tlResp := true.B
+        val toff = tlA.address - cf.apertureBase.U
+        tlRData := (sched.io.cfResp.bits.rdata >> (toff(5, 3) * 64.U))(63, 0)
+        tlDenied := sched.io.cfResp.bits.err
+      }
+      tl.d.valid := tlResp
+      tl.d.bits := Mux(tlA.opcode === TLMessages.Get,
+        tlEdge.AccessAck(tlA, tlRData, tlDenied, tlDenied),
+        tlEdge.AccessAck(tlA, tlDenied))
+      when (tl.d.fire) { tlResp := false.B; tlBusy := false.B }
+      tl.b.valid := false.B
+      tl.c.ready := true.B
+      tl.e.ready := true.B
+      // (1) core-side CacheFlex unit sideband (dedicated wires from the tile, see boom cacheflex/CacheFlexUnit.scala)
+      val sbValid = WireInit(false.B)
+      val sbBits  = WireInit(0.U((new CFReq).getWidth.W))
+      chisel3.util.experimental.BoringUtils.addSink(sbValid, "cf_sb_req_valid")
+      chisel3.util.experimental.BoringUtils.addSink(sbBits, "cf_sb_req_bits")
+      arb.io.in(1).valid := sbValid
+      arb.io.in(1).bits  := sbBits.asTypeOf(new CFReq)
+      arb.io.in(1).bits.src := 1.U
+      val sbReady     = Wire(Bool());        sbReady := arb.io.in(1).ready
+      val sbRespValid = Wire(Bool());        sbRespValid := sched.io.cfResp.valid && sched.io.cfResp.bits.src === 1.U
+      val sbRespData  = Wire(UInt(512.W));   sbRespData := sched.io.cfResp.bits.rdata
+      val sbRespArg   = Wire(UInt(64.W));    sbRespArg := sched.io.cfResp.bits.arg
+      val sbRespErr   = Wire(Bool());        sbRespErr := sched.io.cfResp.bits.err
+      val convClean   = Wire(UInt(64.W));    convClean := sched.io.cfConvClean
+      val convDirty   = Wire(UInt(64.W));    convDirty := sched.io.cfConvDirty
+      val wayMap      = Wire(UInt(8.W));     wayMap := sched.io.cfWayMap
+      chisel3.util.experimental.BoringUtils.addSource(sbReady, "cf_sb_req_ready")
+      chisel3.util.experimental.BoringUtils.addSource(sbRespValid, "cf_sb_resp_valid")
+      chisel3.util.experimental.BoringUtils.addSource(sbRespData, "cf_sb_resp_data")
+      chisel3.util.experimental.BoringUtils.addSource(sbRespArg, "cf_sb_resp_arg")
+      chisel3.util.experimental.BoringUtils.addSource(sbRespErr, "cf_sb_resp_err")
+      chisel3.util.experimental.BoringUtils.addSource(convClean, "cf_l2_conv_clean")
+      chisel3.util.experimental.BoringUtils.addSource(convDirty, "cf_l2_conv_dirty")
+      chisel3.util.experimental.BoringUtils.addSource(wayMap, "cf_l2_way_map")
+      sched.io.cfReq <> arb.io.out
+    }
+    if (cacheflex.isEmpty) {
+      mods.foreach { m => m.io.cfReq.valid := false.B; m.io.cfReq.bits := DontCare }
     }
 
     def json = s"""{"banks":[${mods.map(_.json).mkString(",")}]}"""

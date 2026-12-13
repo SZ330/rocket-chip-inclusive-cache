@@ -43,6 +43,9 @@ case class InclusiveCacheParams(
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
 
+// CacheFlex: when set, the L2 exposes the SPM aperture + core sideband (see CacheFlexEngine.scala)
+case object CacheFlexL2Key extends Field[Option[CacheFlexL2Params]](None)
+
 class WithInclusiveCache(
   nWays: Int = 8,
   capacityKB: Int = 512,
@@ -89,7 +92,12 @@ class WithInclusiveCache(
         outerBuf = bufOuterInterior),
       Some(InclusiveCacheControlParameters(
         address = InclusiveCacheParameters.L2ControlAddress,
-        beatBytes = cbus.beatBytes))))
+        beatBytes = cbus.beatBytes)),
+      p(CacheFlexL2Key)))
+
+    l2.cfnode.foreach { n =>
+      n := sbus.coupleTo("cacheflex_spm") { TLFragmenter(8, sbus.blockBytes) := TLWidthWidget(sbus.beatBytes) := TLBuffer() := _ }
+    }
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =
